@@ -1,0 +1,267 @@
+package com.velaraw.camera.data
+
+import android.net.Uri
+import android.util.Size
+
+/**
+ * Pure stills capture modes — strictly no video modes exist in Vela Raw.
+ */
+enum class CaptureMode(val label: String) {
+    PHOTO("PHOTO"),
+    PORTRAIT_3X("3x PORTRAIT"),
+    PRO("PRO")
+}
+
+/**
+ * Top-bar format selector modes.
+ */
+enum class FormatMode(val shortLabel: String, val displayLabel: String) {
+    RAW_DNG("RAW", "RAW (DNG)"),
+    RAW_PLUS_NEUTRAL("RAW+", "RAW + NEUTRAL"),
+    MAX_64MP("64MP", "64MP MAX")
+}
+
+/**
+ * Framing guide ratios overlaid on the full-sensor viewfinder.
+ */
+enum class AspectRatioMode(val label: String, val ratio: Float) {
+    RATIO_4_3("4:3", 4f / 3f),
+    RATIO_16_9("16:9", 16f / 9f),
+    RATIO_235_1("2.35:1", 2.35f)
+}
+
+enum class FlashMode(val label: String) {
+    OFF("Off"),
+    AUTO("Auto"),
+    ON("On")
+}
+
+enum class FocalPreset(val label: String, val multiplier: Float, val equivMm: Int) {
+    WIDE_1X("1x", 1.0f, 26),
+    STANDARD_2X("2x", 2.0f, 52),
+    PORTRAIT_3X("3x", 3.0f, 78)
+}
+
+enum class MeteringMode(val label: String) {
+    MATRIX("Matrix"),
+    CENTER("Center"),
+    SPOT("Spot")
+}
+
+enum class ShutterFloor(val label: String, val denominator: Int, val exposureNs: Long) {
+    FLOOR_1_30("1/30s", 30, 1_000_000_000L / 30L),
+    FLOOR_1_20("1/20s", 20, 1_000_000_000L / 20L),
+    FLOOR_1_15("1/15s", 15, 1_000_000_000L / 15L)
+}
+
+enum class CompanionFormat(val label: String, val extension: String, val mimeType: String) {
+    JPEG_100("JPEG Q100", "jpg", "image/jpeg"),
+    LOSSLESS_PNG("Lossless PNG", "png", "image/png")
+}
+
+enum class AppThemeMode(val label: String) {
+    DYNAMIC("Dynamic"),
+    DARK("Dark"),
+    PURE_BLACK("Pure Black")
+}
+
+/**
+ * Real-time customizable Clear Chem Liquid Glass settings.
+ */
+data class ClearChemConfig(
+    val blurIntensity: Float = 0.65f,
+    val surfaceTint: Float = 0.30f,
+    val rimHighlights: Float = 0.78f,
+    val lensRefraction: Float = 0.45f,
+    val meltNavTransition: Boolean = true,
+    val thumbnailCornerRadiusDp: Float = 16f,
+    val sheetCornerRadiusDp: Float = 28f,
+    val elasticOverscroll: Boolean = true,
+    val themeMode: AppThemeMode = AppThemeMode.DYNAMIC
+)
+
+/**
+ * Complete persisted application preferences.
+ */
+data class VelaSettings(
+    val prioritize64Mp: Boolean = true,
+    val dualSaveRawAndNeutral: Boolean = true,
+    val multiFrameDetailMerge: Boolean = true,
+    val shutterFloor: ShutterFloor = ShutterFloor.FLOOR_1_20,
+    val aspectRatio: AspectRatioMode = AspectRatioMode.RATIO_4_3,
+    val showGrid: Boolean = true,
+    val showHistogram: Boolean = true,
+    val showFocusPeaking: Boolean = false,
+    val showHighlightZebra: Boolean = false,
+    val companionFormat: CompanionFormat = CompanionFormat.JPEG_100,
+    val defaultAperture: Float = 2.0f,
+    val edgeRefinementStrength: Float = 0.78f,
+    val saveDepthMap: Boolean = false,
+    val clearChem: ClearChemConfig = ClearChemConfig()
+)
+
+/**
+ * Live Pro manual camera overrides. Null values mean auto max-light algorithm controls them.
+ */
+data class ManualControlsState(
+    val manualIso: Int? = null,
+    val manualShutterNs: Long? = null,
+    val manualFocusDistance: Float? = null,
+    val manualWbKelvin: Int? = null,
+    val evBiasSteps: Int = 0,
+    val meteringMode: MeteringMode = MeteringMode.MATRIX
+)
+
+/**
+ * Real-time preview telemetry extracted from Camera2 capture results and YUV analyzer.
+ */
+data class LiveTelemetry(
+    val iso: Int = 100,
+    val exposureTimeNs: Long = 1_000_000_000L / 60L,
+    val aperture: Float = 1.7f,
+    val focusDistance: Float = 0f,
+    val wbKelvin: Int = 5200,
+    val isAfLocked: Boolean = false,
+    val histogram: FloatArray = FloatArray(64),
+    val clippingFraction: Float = 0f,
+    val hardwareStatusBadge: String = "INITIALIZING",
+    val activeResolutionLabel: String = "--"
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is LiveTelemetry) return false
+        return iso == other.iso &&
+            exposureTimeNs == other.exposureTimeNs &&
+            aperture == other.aperture &&
+            focusDistance == other.focusDistance &&
+            wbKelvin == other.wbKelvin &&
+            isAfLocked == other.isAfLocked &&
+            histogram.contentEquals(other.histogram) &&
+            clippingFraction == other.clippingFraction &&
+            hardwareStatusBadge == other.hardwareStatusBadge &&
+            activeResolutionLabel == other.activeResolutionLabel
+    }
+
+    override fun hashCode(): Int {
+        var result = iso
+        result = 31 * result + exposureTimeNs.hashCode()
+        result = 31 * result + aperture.hashCode()
+        result = 31 * result + focusDistance.hashCode()
+        result = 31 * result + wbKelvin
+        result = 31 * result + isAfLocked.hashCode()
+        result = 31 * result + histogram.contentHashCode()
+        result = 31 * result + clippingFraction.hashCode()
+        result = 31 * result + hardwareStatusBadge.hashCode()
+        result = 31 * result + activeResolutionLabel.hashCode()
+        return result
+    }
+}
+
+/**
+ * Represents a captured photo asset pair in DCIM/VelaRaw/.
+ */
+data class CapturedPhoto(
+    val id: Long,
+    val displayName: String,
+    val previewUri: Uri,
+    val dngUri: Uri? = null,
+    val unblurredUri: Uri? = null,
+    val depthUri: Uri? = null,
+    val mimeType: String,
+    val width: Int,
+    val height: Int,
+    val dateTakenMs: Long,
+    val iso: Int? = null,
+    val exposureTimeNs: Long? = null,
+    val apertureLabel: String? = null,
+    val focalEquivMm: Int? = null,
+    val isPortrait: Boolean = false,
+    val isMaxRes: Boolean = false
+)
+
+/**
+ * Camera sensor diagnostics surfaced in Settings.
+ */
+data class SensorDiagnostics(
+    val cameraId: String = "0",
+    val hardwareLevelLabel: String = "Unknown",
+    val supportsRaw: Boolean = false,
+    val supportsUltraHighRes: Boolean = false,
+    val supportsManualSensor: Boolean = false,
+    val supportsManualPostProcessing: Boolean = false,
+    val supportsManualToneCurve: Boolean = false,
+    val supportsEdgeOff: Boolean = false,
+    val supportsFlash: Boolean = false,
+    val defaultRawSize: Size? = null,
+    val maxResRawSize: Size? = null,
+    val defaultJpegSize: Size? = null,
+    val maxResJpegSize: Size? = null,
+    val isoRange: IntRange = 100..3200,
+    val minExposureNs: Long = 250_000L,
+    val maxExposureNs: Long = 1_000_000_000L,
+    val minFocusDistance: Float = 10f,
+    val maxZoomRatio: Float = 4f,
+    val evStepFloat: Float = 1f / 3f,
+    val evRangeSteps: IntRange = -9..9,
+    val physicalAperture: Float = 1.7f,
+    val focalLengthMm: Float = 4.7f
+)
+
+/**
+ * Palette tones extracted dynamically from the latest photo for Layer 1 living atmosphere.
+ */
+data class AtmosphericPalette(
+    val primaryArgb: Int = 0xFF1A202C.toInt(),
+    val secondaryArgb: Int = 0xFF2D3748.toInt(),
+    val accentArgb: Int = 0xFF6B8BB8.toInt(),
+    val lightWashArgb: Int = 0xFFEAECEF.toInt(),
+    val darkWashArgb: Int = 0xFF101318.toInt()
+)
+
+/**
+ * Standard photographic aperture stops for 3x Portrait virtual lens dial.
+ */
+object ApertureStops {
+    val stops: List<Float> = listOf(1.4f, 1.8f, 2.0f, 2.4f, 2.8f, 4.0f, 5.6f, 8.0f, 11.0f, 16.0f)
+
+    fun format(fStop: Float): String {
+        return if (fStop >= 11f) "f/${fStop.toInt()}" else String.format("f/%.1f", fStop)
+    }
+
+    fun nearest(value: Float): Float = stops.minByOrNull { kotlin.math.abs(it - value) } ?: 2.0f
+}
+
+/**
+ * Manual shutter speed stops from 1/4000s up to 1s.
+ */
+object ShutterStops {
+    val stopsNs: List<Long> = listOf(
+        250_000L,        // 1/4000
+        500_000L,        // 1/2000
+        1_000_000L,      // 1/1000
+        2_000_000L,      // 1/500
+        4_000_000L,      // 1/250
+        8_000_000L,      // 1/125
+        16_666_667L,     // 1/60
+        33_333_333L,     // 1/30
+        50_000_000L,     // 1/20
+        66_666_667L,     // 1/15
+        125_000_000L,    // 1/8
+        250_000_000L,    // 1/4
+        500_000_000L,    // 1/2
+        1_000_000_000L   // 1s
+    )
+
+    fun format(exposureNs: Long): String {
+        if (exposureNs <= 0L) return "--"
+        return if (exposureNs >= 800_000_000L) {
+            val sec = exposureNs / 1_000_000_000.0
+            if (kotlin.math.abs(sec - 1.0) < 0.08) "1s" else String.format("%.1fs", sec)
+        } else if (exposureNs >= 350_000_000L) {
+            "1/2s"
+        } else {
+            val denom = (1_000_000_000.0 / exposureNs).toInt().coerceAtLeast(1)
+            "1/${denom}s"
+        }
+    }
+}

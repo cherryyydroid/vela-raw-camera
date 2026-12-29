@@ -1,0 +1,151 @@
+package com.velaraw.camera
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.core.content.ContextCompat
+import com.velaraw.camera.ui.screens.CameraScreen
+import com.velaraw.camera.ui.screens.GalleryPreviewScreen
+import com.velaraw.camera.ui.screens.PermissionScreen
+import com.velaraw.camera.ui.screens.SettingsScreen
+import com.velaraw.camera.ui.state.AppScreen
+import com.velaraw.camera.ui.state.VelaViewModel
+import com.velaraw.camera.ui.theme.VelaRawTheme
+
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: VelaViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
+
+        setContent {
+            val settings by viewModel.settings.collectAsState()
+            val atmosphere by viewModel.atmospherePalette.collectAsState()
+            val atmosphereBitmap by viewModel.atmosphereBitmap.collectAsState()
+            val screen by viewModel.currentScreen.collectAsState()
+            val lastPhoto by viewModel.lastPhoto.collectAsState()
+            val diagnostics by viewModel.diagnostics.collectAsState()
+
+            var hasCameraPermission by remember {
+                mutableStateOf(
+                    ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.CAMERA
+                    ) == PackageManager.PERMISSION_GRANTED
+                )
+            }
+
+            val permissionLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestPermission()
+            ) { granted ->
+                hasCameraPermission = granted
+            }
+
+            VelaRawTheme(
+                clearChem = settings.clearChem,
+                atmosphere = atmosphere
+            ) {
+                if (!hasCameraPermission) {
+                    PermissionScreen(
+                        onRequestPermission = {
+                            permissionLauncher.launch(Manifest.permission.CAMERA)
+                        }
+                    )
+                } else {
+                    AnimatedContent(
+                        targetState = screen,
+                        modifier = Modifier.fillMaxSize(),
+                        transitionSpec = {
+                            when (targetState) {
+                                AppScreen.SETTINGS -> {
+                                    (slideInHorizontally(
+                                        initialOffsetX = { it / 3 },
+                                        animationSpec = spring(
+                                            dampingRatio = Spring.DampingRatioLowBouncy,
+                                            stiffness = Spring.StiffnessMediumLow
+                                        )
+                                    ) + fadeIn(spring(stiffness = Spring.StiffnessMedium))) togetherWith
+                                        fadeOut(spring(stiffness = Spring.StiffnessMedium))
+                                }
+                                AppScreen.GALLERY -> {
+                                    (scaleIn(
+                                        initialScale = 0.90f,
+                                        animationSpec = spring(
+                                            dampingRatio = Spring.DampingRatioMediumBouncy,
+                                            stiffness = Spring.StiffnessMedium
+                                        )
+                                    ) + fadeIn()) togetherWith fadeOut()
+                                }
+                                AppScreen.CAMERA -> {
+                                    fadeIn(spring(stiffness = Spring.StiffnessMediumLow)) togetherWith
+                                        (slideOutHorizontally(
+                                            targetOffsetX = { it / 3 },
+                                            animationSpec = spring(stiffness = Spring.StiffnessMedium)
+                                        ) + fadeOut())
+                                }
+                            }
+                        },
+                        label = "vela_screen_nav"
+                    ) { activeScreen ->
+                        when (activeScreen) {
+                            AppScreen.CAMERA -> CameraScreen(viewModel = viewModel)
+                            AppScreen.GALLERY -> {
+                                val photo = lastPhoto
+                                if (photo != null) {
+                                    GalleryPreviewScreen(
+                                        photo = photo,
+                                        atmosphereBitmap = atmosphereBitmap,
+                                        onBack = { viewModel.navigateTo(AppScreen.CAMERA) },
+                                        onOpenLightroom = { viewModel.openInLightroom(this@MainActivity, it) },
+                                        onOpenGallery = { viewModel.openInGallery(this@MainActivity, it) },
+                                        onDelete = { viewModel.deletePhoto(it) }
+                                    )
+                                } else {
+                                    CameraScreen(viewModel = viewModel)
+                                }
+                            }
+                            AppScreen.SETTINGS -> SettingsScreen(
+                                settings = settings,
+                                diagnostics = diagnostics,
+                                atmosphereBitmap = atmosphereBitmap,
+                                onBack = { viewModel.navigateTo(AppScreen.CAMERA) },
+                                onUpdateSettings = { viewModel.updateSettings(it) },
+                                onUpdateClearChem = { viewModel.updateClearChem(it) },
+                                onResetClearChem = { viewModel.resetClearChem() }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        viewModel.closeCamera()
+    }
+}

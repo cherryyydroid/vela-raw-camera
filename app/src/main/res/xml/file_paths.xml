@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path
+        name="vela_cache"
+        path="." />
+    <external-path
+        name="vela_dcim"
+        path="DCIM/VelaRaw/" />
+</paths>
