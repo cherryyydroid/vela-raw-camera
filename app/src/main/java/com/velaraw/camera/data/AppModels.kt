@@ -158,6 +158,62 @@ data class LiveTelemetry(
 }
 
 /**
+ * Honest sensor/output resolution classification — never mislabels upscaled 16MP as native 64MP.
+ */
+enum class ResolutionClass(val badge: String) {
+    NATIVE_64MP("Native 64MP"),
+    NATIVE_16MP_BINNED("Native 16MP Binned"),
+    RECONSTRUCTED_SR("Reconstructed SR"),
+    UPSCALED_FROM_16MP("Upscaled 16MP")
+}
+
+/**
+ * Persistent background capture & portrait rendering lifecycle states.
+ */
+enum class CaptureJobState(val label: String) {
+    CAPTURED("Captured"),
+    RAW_SAVED("RAW Saved"),
+    PROCESSING("Processing"),
+    PREVIEW_READY("Preview Ready"),
+    FINAL_SAVING("Saving Final"),
+    COMPLETED("Completed"),
+    FAILED("Failed"),
+    RETRYING("Retrying")
+}
+
+/**
+ * Measured wall-clock stage timings (ms) for on-device performance benchmarking & Diagnostic Lab.
+ */
+data class RenderStageTimings(
+    val captureMs: Long = 0L,
+    val rawSaveMs: Long = 0L,
+    val srMergeMs: Long = 0L,
+    val depthInferenceMs: Long = 0L,
+    val segmentationMs: Long = 0L,
+    val guidedFilterMs: Long = 0L,
+    val cocMs: Long = 0L,
+    val previewReadyMs: Long = 0L,
+    val bokehRenderMs: Long = 0L,
+    val encodeAndSaveMs: Long = 0L,
+    val totalFinalMs: Long = 0L,
+    val thermalStatusLabel: String = "Nominal",
+    val depthBackendLabel: String = "Unknown"
+)
+
+/**
+ * Scene luminance distribution computed from the live YUV stream for intelligent AE.
+ */
+data class SceneLuminanceStats(
+    val p05: Float = 0.08f,
+    val p50: Float = 0.45f,
+    val p90: Float = 0.80f,
+    val p99: Float = 0.94f,
+    val specularFraction: Float = 0f,
+    val clippingFraction: Float = 0f,
+    val shadowNoiseRisk: Boolean = false
+)
+
+/**
  * Represents a captured photo asset pair in DCIM/VelaRaw/.
  */
 data class CapturedPhoto(
@@ -176,11 +232,17 @@ data class CapturedPhoto(
     val apertureLabel: String? = null,
     val focalEquivMm: Int? = null,
     val isPortrait: Boolean = false,
-    val isMaxRes: Boolean = false
+    val isMaxRes: Boolean = false,
+    val jobId: String? = null,
+    val jobState: CaptureJobState = CaptureJobState.COMPLETED,
+    val resolutionClass: ResolutionClass? = null,
+    val sourceResolutionLabel: String? = null,
+    val failureReason: String? = null,
+    val stageTimings: RenderStageTimings? = null
 )
 
 /**
- * Camera sensor diagnostics surfaced in Settings.
+ * Camera sensor diagnostics surfaced in Settings & Diagnostic Lab.
  */
 data class SensorDiagnostics(
     val cameraId: String = "0",
@@ -204,7 +266,15 @@ data class SensorDiagnostics(
     val evStepFloat: Float = 1f / 3f,
     val evRangeSteps: IntRange = -9..9,
     val physicalAperture: Float = 1.7f,
-    val focalLengthMm: Float = 4.7f
+    val focalLengthMm: Float = 4.7f,
+    val pixelArraySize: Size? = null,
+    val activeArraySize: Size? = null,
+    val maxYuvSize: Size? = null,
+    val allBackCameraIds: List<String> = emptyList(),
+    val physicalCameraIds: List<String> = emptyList(),
+    val availableFocalLengthsMm: List<Float> = emptyList(),
+    val native64MpPortraitAccessible: Boolean = false,
+    val portraitStreamClassLabel: String = "Checking..."
 )
 
 /**

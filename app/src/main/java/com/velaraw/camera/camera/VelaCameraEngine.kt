@@ -31,6 +31,8 @@ import com.velaraw.camera.data.FocalPreset
 import com.velaraw.camera.data.FormatMode
 import com.velaraw.camera.data.LiveTelemetry
 import com.velaraw.camera.data.ManualControlsState
+import com.velaraw.camera.data.MeteringMode
+import com.velaraw.camera.data.SceneLuminanceStats
 import com.velaraw.camera.data.SensorDiagnostics
 import com.velaraw.camera.data.ShutterFloor
 import kotlinx.coroutines.CompletableDeferred
@@ -57,8 +59,8 @@ import kotlin.math.abs
  * - Full-sensor preview stream + lightweight YUV analysis stream (histogram, zebra, peaking)
  * - Direct RAW_SENSOR capture (64MP max-resolution when exposed by HAL, clean 16MP fallback)
  * - Neutral cinema-flat JPEG companion stream (EDGE_OFF, NR_MINIMAL, flat neutral tone curve)
- * - Max-light exposure computation & manual ISO/Shutter/Focus/WB/EV/Metering overrides
- * - Optional 4-frame burst capture for Bayer-safe RAW & RGB detail merging
+ * - Motion-aware portrait exposure + max-light 1x exposure & manual overrides
+ * - Atomic capture-time gravity orientation locking & face-weighted AE metering
  */
 class VelaCameraEngine(private val context: Context) {
 
@@ -76,11 +78,19 @@ class VelaCameraEngine(private val context: Context) {
         val usedMaxRes: Boolean,
         val whiteLevel: Int,
         val jpegSize: Size? = null,
-        val isPortraitNative64Mp: Boolean = false
+        val isPortraitNative64Mp: Boolean = false,
+        val deviceOrientationDegrees: Int = 0,
+        val captureRotationDegrees: Int = sensorOrientation,
+        val orientationSourceLabel: String = "TYPE_GRAVITY",
+        val orientationFlatFallback: Boolean = false,
+        val sceneStats: SceneLuminanceStats = SceneLuminanceStats(),
+        val captureWallMs: Long = 0L,
+        val previewZoomRatio: Float = 1.0f
     )
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val gravityTracker = GravityOrientationTracker(context.applicationContext)
 
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
@@ -118,6 +128,8 @@ class VelaCameraEngine(private val context: Context) {
     private var lastAnalysisTimestampMs: Long = 0L
     private var highlightGuardEv: Float = 0f
     private var lastAppliedHighlightGuardSteps: Int = 0
+    @Volatile private var latestSceneStats: SceneLuminanceStats = SceneLuminanceStats()
+    @Volatile private var activeFaceMeteringRect: MeteringRectangle? = null
 
     private val isCapturing = AtomicBoolean(false)
     private val isOpening = AtomicBoolean(false)
@@ -149,6 +161,19 @@ class VelaCameraEngine(private val context: Context) {
     fun getPreviewSize(): Size = profile?.previewSize ?: Size(1440, 1080)
 
     fun getSensorOrientation(): Int = profile?.sensorOrientation ?: 90
+
+    fun startOrientationTracking() {
+        gravityTracker.start()
+    }
+
+    fun stopOrientationTracking() {
+        gravityTracker.stop()
+    }
+
+    fun getCurrentOrientationSnapshot(): GravityOrientationTracker.LockedCaptureOrientation {
+        val sensorOrient = profile?.sensorOrientation ?: 90
+        return gravityTracker.lockForCapture(sensorOrient, isBackCamera = true)
+    }
 
     fun clearError() {
         _errorMessage.value = null
@@ -289,28 +314,23 @@ class VelaCameraEngine(private val context: Context) {
         val handler = cameraHandler ?: return
         val preview = previewSurface ?: return
 
-        val activeArray = p.activeArrayDefault
-        val rectSize = (minOf(activeArray.width(), activeArray.height()) * 0.14f).toInt().coerceAtLeast(64)
-        // Map portrait normalized screen coordinate (normX, normY) to sensor coordinates.
-        val sensorNormX = when (p.sensorOrientation) {
-            90 -> normY
-            270 -> 1f - normY
-            180 -> 1f - normX
-            else -> normX
-        }
-        val sensorNormY = when (p.sensorOrientation) {
-            90 -> 1f - normX
-            270 -> normX
-            180 -> 1f - normY
-            else -> normY
-        }
-
-        val cx = (activeArray.left + sensorNormX.coerceIn(0.05f, 0.95f) * activeArray.width()).toInt()
-        val cy = (activeArray.top + sensorNormY.coerceIn(0.05f, 0.95f) * activeArray.height()).toInt()
-        val left = (cx - rectSize / 2).coerceIn(activeArray.left, activeArray.right - rectSize)
-        val top = (cy - rectSize / 2).coerceIn(activeArray.top, activeArray.bottom - rectSize)
+        val activeZoom = currentFocalPreset.multiplier.coerceIn(1.0f, p.diagnostics.maxZoomRatio)
+        val mappedRect = FocusCoordinateMapper.previewTapToSensorRect(
+            normX = normX,
+            normY = normY,
+            activeArray = p.activeArrayDefault,
+            sensorOrientation = p.sensorOrientation,
+            zoomRatio = activeZoom,
+            rectFraction = 0.14f
+        )
         val focusRect = arrayOf(
-            MeteringRectangle(left, top, rectSize, rectSize, MeteringRectangle.METERING_WEIGHT_MAX)
+            MeteringRectangle(
+                mappedRect.left,
+                mappedRect.top,
+                mappedRect.width(),
+                mappedRect.height(),
+                MeteringRectangle.METERING_WEIGHT_MAX
+            )
         )
 
         runCatching {
@@ -330,7 +350,8 @@ class VelaCameraEngine(private val context: Context) {
     }
 
     /**
-     * Executes a pure stills capture (single frame or 4-frame burst merge).
+     * Executes a pure stills capture (single frame or 4-frame burst merge) with atomic
+     * capture-time gravity orientation lock.
      */
     suspend fun captureStill(
         wantRaw: Boolean,
@@ -343,6 +364,12 @@ class VelaCameraEngine(private val context: Context) {
         val handler = cameraHandler ?: return null
 
         if (!isCapturing.compareAndSet(false, true)) return null
+        val captureStartNs = System.nanoTime()
+
+        // Atomically lock physical gravity orientation at shutter activation.
+        val lockedOrient = gravityTracker.lockForCapture(p.sensorOrientation, isBackCamera = true)
+        val sceneSnapshot = latestSceneStats
+        val previewZoomAtCapture = currentFocalPreset.multiplier.coerceIn(1.0f, p.diagnostics.maxZoomRatio)
 
         val useRaw = wantRaw && rawReader != null && p.diagnostics.supportsRaw
         val useJpeg = wantNeutral && jpegReader != null
@@ -357,19 +384,30 @@ class VelaCameraEngine(private val context: Context) {
                 currentManual.manualIso == null &&
                 currentManual.manualShutterNs == null &&
                 currentManual.evBiasSteps == 0
-            val evStops = if (autoHighlightAllowed) {
-                userEvStops + highlightGuardEv
+            val smartHighlightEv = if (autoHighlightAllowed) {
+                ExposureEngine.computeSmartHighlightBiasEv(sceneSnapshot)
             } else {
-                userEvStops
+                0f
             }
-            val decision = ExposureEngine.computeOptimalExposure(
-                meteredIso = lastMeteredIso,
-                meteredExposureNs = lastMeteredExposureNs,
-                evBiasStops = evStops,
-                shutterFloor = currentShutterFloor,
-                manual = currentManual,
-                profile = p
-            )
+            val decision = if (isPortraitSession) {
+                ExposureEngine.computeMotionAwarePortraitExposure(
+                    meteredIso = lastMeteredIso,
+                    meteredExposureNs = lastMeteredExposureNs,
+                    userEvBiasStops = userEvStops,
+                    sceneStats = sceneSnapshot,
+                    manual = currentManual,
+                    profile = p
+                )
+            } else {
+                ExposureEngine.computeOptimalExposure(
+                    meteredIso = lastMeteredIso,
+                    meteredExposureNs = lastMeteredExposureNs,
+                    evBiasStops = userEvStops,
+                    shutterFloor = currentShutterFloor,
+                    manual = currentManual,
+                    profile = p
+                )
+            }
 
             val rawDone = CompletableDeferred<Unit>()
             val jpegDone = CompletableDeferred<Unit>()
@@ -401,20 +439,18 @@ class VelaCameraEngine(private val context: Context) {
                     }
 
                     // In 3x Portrait mode, always capture full uncropped 4:3 sensor readout (zoom 1.0f)
-                    // so HAL never delivers a 9:16 crop or mushy digital zoom; 3x crop is applied cleanly
-                    // after native 64MP readout or 4-frame sub-pixel super-resolution merge.
-                    val appliedZoom = if (isPortraitSession) {
+                    // so HAL never delivers a 9:16 crop or mushy digital zoom.
+                    if (isPortraitSession) {
                         try {
                             set(CaptureRequest.CONTROL_ZOOM_RATIO, 1.0f)
                         } catch (_: Throwable) {
                             set(CaptureRequest.SCALER_CROP_REGION, p.activeArrayDefault)
                         }
-                        1.0f
                     } else {
                         applyZoom(this, p, currentFocalPreset, sessionUsesMaxRes)
                     }
 
-                    // Direct low-ISO / longer-shutter exposure control when manual sensor is available.
+                    // Direct low-ISO / motion-aware shutter control when manual sensor is available.
                     if (p.diagnostics.supportsManualSensor) {
                         set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
                         set(CaptureRequest.SENSOR_SENSITIVITY, decision.iso)
@@ -425,7 +461,7 @@ class VelaCameraEngine(private val context: Context) {
                         )
                     } else {
                         val guardSteps = if (autoHighlightAllowed && p.diagnostics.evStepFloat > 0f) {
-                            kotlin.math.round(highlightGuardEv / p.diagnostics.evStepFloat).toInt()
+                            kotlin.math.round(smartHighlightEv / p.diagnostics.evStepFloat).toInt()
                         } else 0
                         val targetEvSteps = (currentManual.evBiasSteps + guardSteps).coerceIn(
                             p.diagnostics.evRangeSteps.first,
@@ -475,14 +511,19 @@ class VelaCameraEngine(private val context: Context) {
                         set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
                     }
 
-                    // Metering region
-                    ExposureEngine.buildMeteringRects(p.activeArrayDefault, currentManual.meteringMode)
-                        ?.let { set(CaptureRequest.CONTROL_AE_REGIONS, it) }
+                    // Metering region (prefer face-weighted AE in 3x Portrait Matrix mode)
+                    val portraitFaceRect = if (isPortraitSession && currentManual.meteringMode == MeteringMode.MATRIX) {
+                        activeFaceMeteringRect
+                    } else null
+                    if (portraitFaceRect != null) {
+                        set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(portraitFaceRect))
+                    } else {
+                        ExposureEngine.buildMeteringRects(p.activeArrayDefault, currentManual.meteringMode)
+                            ?.let { set(CaptureRequest.CONTROL_AE_REGIONS, it) }
+                    }
 
                     set(CaptureRequest.JPEG_QUALITY, 100.toByte())
-                    set(CaptureRequest.JPEG_ORIENTATION, p.sensorOrientation)
-                    // Keep internal zoom note unused warning quiet
-                    appliedZoom
+                    set(CaptureRequest.JPEG_ORIENTATION, lockedOrient.captureRotationDegrees)
                 }.build()
             }
 
@@ -550,6 +591,7 @@ class VelaCameraEngine(private val context: Context) {
                 return null
             }
 
+            val captureWallMs = ((System.nanoTime() - captureStartNs) / 1_000_000L).coerceAtLeast(1L)
             val whiteLevel = p.characteristics.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023
             val appliedZoomRatio = if (isPortraitSession || sessionUsesMaxRes) {
                 1.0f
@@ -571,7 +613,14 @@ class VelaCameraEngine(private val context: Context) {
                 usedMaxRes = sessionUsesMaxRes,
                 whiteLevel = whiteLevel,
                 jpegSize = activeJpegSize,
-                isPortraitNative64Mp = portraitNative64
+                isPortraitNative64Mp = portraitNative64,
+                deviceOrientationDegrees = lockedOrient.deviceOrientationDegrees,
+                captureRotationDegrees = lockedOrient.captureRotationDegrees,
+                orientationSourceLabel = lockedOrient.sensorSourceLabel,
+                orientationFlatFallback = lockedOrient.usedFallbackFlatHold,
+                sceneStats = sceneSnapshot,
+                captureWallMs = captureWallMs,
+                previewZoomRatio = previewZoomAtCapture
             )
         } catch (t: Throwable) {
             _errorMessage.value = "Capture failed: ${t.message}"
@@ -627,6 +676,7 @@ class VelaCameraEngine(private val context: Context) {
                             showFocusPeaking = showFocusPeaking
                         )
                         if (frame != null) {
+                            latestSceneStats = frame.sceneStats
                             _telemetry.update {
                                 it.copy(
                                     histogram = frame.histogram,
@@ -636,7 +686,7 @@ class VelaCameraEngine(private val context: Context) {
                             if (showZebra || showFocusPeaking) {
                                 _overlayBitmap.value = frame.overlayBitmap
                             }
-                            updateHighlightProtectionGuard(frame.clippingFraction, p)
+                            updateHighlightProtectionGuard(frame.sceneStats, p)
                         }
                     }
                 } finally {
@@ -784,11 +834,11 @@ class VelaCameraEngine(private val context: Context) {
     }
 
     /**
-     * Smoothly biases Camera2 AE compensation gently downward (up to -0.5 EV) when >1.5% of the live
-     * luminance histogram approaches clipping in 3x Portrait auto-exposure mode.
+     * Smoothly biases Camera2 AE compensation gently using smart highlight statistics
+     * (ignoring pinpoint specular glints and guarding dim portrait midtones).
      * Leaves manual overrides, normal 1x Photo mode, and linear .dng RAW untouched.
      */
-    private fun updateHighlightProtectionGuard(clippingFraction: Float, p: CameraProfile) {
+    private fun updateHighlightProtectionGuard(sceneStats: SceneLuminanceStats, p: CameraProfile) {
         val eligible = currentCaptureMode == CaptureMode.PORTRAIT_3X &&
             currentManual.manualIso == null &&
             currentManual.manualShutterNs == null &&
@@ -803,22 +853,13 @@ class VelaCameraEngine(private val context: Context) {
             return
         }
 
-        val nextEv = when {
-            clippingFraction > 0.015f -> {
-                val excess = ((clippingFraction - 0.015f) / 0.055f).coerceIn(0f, 1f)
-                val target = -(0.17f + excess * 0.33f).coerceAtMost(0.50f)
-                (highlightGuardEv * 0.65f + target * 0.35f).coerceIn(-0.50f, 0f)
-            }
-            clippingFraction < 0.006f && highlightGuardEv < -0.01f -> {
-                (highlightGuardEv + 0.04f).coerceAtMost(0f)
-            }
-            else -> highlightGuardEv
-        }
-        highlightGuardEv = nextEv
+        val targetEv = ExposureEngine.computeSmartHighlightBiasEv(sceneStats)
+        highlightGuardEv = (highlightGuardEv * 0.65f + targetEv * 0.35f).coerceIn(-0.67f, 0.20f)
 
         val evStep = p.diagnostics.evStepFloat.takeIf { it > 0f } ?: return
-        val maxNegSteps = -(0.50f / evStep).toInt().coerceAtLeast(1)
-        val targetSteps = kotlin.math.round(nextEv / evStep).toInt().coerceIn(maxNegSteps, 0)
+        val maxNegSteps = -(0.67f / evStep).toInt().coerceAtLeast(1)
+        val maxPosSteps = (0.20f / evStep).toInt().coerceAtLeast(0)
+        val targetSteps = kotlin.math.round(highlightGuardEv / evStep).toInt().coerceIn(maxNegSteps, maxPosSteps)
         if (targetSteps != lastAppliedHighlightGuardSteps) {
             lastAppliedHighlightGuardSteps = targetSteps
             updateRepeatingPreview()
@@ -828,6 +869,24 @@ class VelaCameraEngine(private val context: Context) {
     private fun applyCommonPreviewSettings(builder: CaptureRequest.Builder, p: CameraProfile) {
         ExposureEngine.applyCinemaFlatIsp(builder, p)
         applyZoom(builder, p, currentFocalPreset, maxResActive = false)
+
+        // Enable lightweight hardware face detection when supported so 3x Portrait AE favors faces.
+        val faceModes = p.characteristics.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES)
+            ?: IntArray(0)
+        if (currentCaptureMode == CaptureMode.PORTRAIT_3X &&
+            faceModes.contains(CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE)
+        ) {
+            builder.set(
+                CaptureRequest.STATISTICS_FACE_DETECT_MODE,
+                CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE
+            )
+        } else if (faceModes.contains(CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF)) {
+            builder.set(
+                CaptureRequest.STATISTICS_FACE_DETECT_MODE,
+                CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF
+            )
+            activeFaceMeteringRect = null
+        }
 
         val manualIso = currentManual.manualIso
         val manualShutter = currentManual.manualShutterNs
@@ -850,8 +909,15 @@ class VelaCameraEngine(private val context: Context) {
                     p.diagnostics.evRangeSteps.last
                 )
             )
-            ExposureEngine.buildMeteringRects(p.activeArrayDefault, currentManual.meteringMode)
-                ?.let { builder.set(CaptureRequest.CONTROL_AE_REGIONS, it) }
+            val faceRect = if (currentCaptureMode == CaptureMode.PORTRAIT_3X && currentManual.meteringMode == MeteringMode.MATRIX) {
+                activeFaceMeteringRect
+            } else null
+            if (faceRect != null) {
+                builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(faceRect))
+            } else {
+                ExposureEngine.buildMeteringRects(p.activeArrayDefault, currentManual.meteringMode)
+                    ?.let { builder.set(CaptureRequest.CONTROL_AE_REGIONS, it) }
+            }
         }
 
         val mf = currentManual.manualFocusDistance
@@ -923,6 +989,28 @@ class VelaCameraEngine(private val context: Context) {
                 lastMeteredExposureNs = exp
             }
 
+            if (currentCaptureMode == CaptureMode.PORTRAIT_3X) {
+                val faces = result.get(CaptureResult.STATISTICS_FACES)
+                val activeArr = profile?.activeArrayDefault
+                if (!faces.isNullOrEmpty() && activeArr != null) {
+                    val primary = faces.maxByOrNull { it.bounds.width() * it.bounds.height() }
+                    val b = primary?.bounds
+                    if (b != null && b.width() > 24 && b.height() > 24) {
+                        val clamped = Rect(
+                            b.left.coerceIn(activeArr.left, activeArr.right - 16),
+                            b.top.coerceIn(activeArr.top, activeArr.bottom - 16),
+                            b.right.coerceIn(activeArr.left + 16, activeArr.right),
+                            b.bottom.coerceIn(activeArr.top + 16, activeArr.bottom)
+                        )
+                        if (clamped.width() >= 16 && clamped.height() >= 16) {
+                            activeFaceMeteringRect = MeteringRectangle(clamped, 600)
+                        }
+                    }
+                } else {
+                    activeFaceMeteringRect = null
+                }
+            }
+
             val isLocked = afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
                 afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED
 
@@ -954,7 +1042,7 @@ class VelaCameraEngine(private val context: Context) {
             currentCaptureMode == CaptureMode.PORTRAIT_3X && CameraCapabilities.isNative64MpClass(jpegSize) ->
                 "3x PORTRAIT · ${mpJpeg}MP NATIVE 4:3"
             currentCaptureMode == CaptureMode.PORTRAIT_3X ->
-                "3x PORTRAIT · ${mpJpeg}MP×4 SR → 64MP"
+                "3x PORTRAIT · ${mpJpeg}MP×4 SR"
             sessionUsesMaxRes && mpRaw >= 48L -> "${mpRaw}MP MAX RAW"
             sessionUsesMaxRes && mpJpeg >= 48L -> "${mpJpeg}MP MAX · ${mpRaw}MP RAW"
             p.diagnostics.supportsRaw && currentFormatMode == FormatMode.MAX_64MP -> "${mpRaw}MP RAW (HAL BINNED)"

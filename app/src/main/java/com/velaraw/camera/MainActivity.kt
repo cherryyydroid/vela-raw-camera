@@ -27,6 +27,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import com.velaraw.camera.ui.screens.CameraScreen
+import com.velaraw.camera.ui.screens.DiagnosticLabScreen
 import com.velaraw.camera.ui.screens.GalleryPreviewScreen
 import com.velaraw.camera.ui.screens.PermissionScreen
 import com.velaraw.camera.ui.screens.SettingsScreen
@@ -81,7 +82,7 @@ class MainActivity : ComponentActivity() {
                         modifier = Modifier.fillMaxSize(),
                         transitionSpec = {
                             when (targetState) {
-                                AppScreen.SETTINGS -> {
+                                AppScreen.SETTINGS, AppScreen.DIAGNOSTIC_LAB -> {
                                     (slideInHorizontally(
                                         initialOffsetX = { it / 3 },
                                         animationSpec = spring(
@@ -122,7 +123,9 @@ class MainActivity : ComponentActivity() {
                                         onBack = { viewModel.navigateTo(AppScreen.CAMERA) },
                                         onOpenLightroom = { viewModel.openInLightroom(this@MainActivity, it) },
                                         onOpenGallery = { viewModel.openInGallery(this@MainActivity, it) },
-                                        onDelete = { viewModel.deletePhoto(it) }
+                                        onDelete = { viewModel.deletePhoto(it) },
+                                        onRetryJob = { viewModel.retryJob(it) },
+                                        onOpenDiagnosticLab = { viewModel.navigateTo(AppScreen.DIAGNOSTIC_LAB) }
                                     )
                                 } else {
                                     CameraScreen(viewModel = viewModel)
@@ -135,10 +138,19 @@ class MainActivity : ComponentActivity() {
                                     diagnostics = diagnostics,
                                     atmosphereBitmap = atmosphereBitmap,
                                     depthEngineStatus = depthStatus,
+                                    gravityOrientationStatus = viewModel.getGravityOrientationTelemetry(),
+                                    onOpenDiagnosticLab = { viewModel.navigateTo(AppScreen.DIAGNOSTIC_LAB) },
                                     onBack = { viewModel.navigateTo(AppScreen.CAMERA) },
                                     onUpdateSettings = { viewModel.updateSettings(it) },
                                     onUpdateClearChem = { viewModel.updateClearChem(it) },
                                     onResetClearChem = { viewModel.resetClearChem() }
+                                )
+                            }
+                            AppScreen.DIAGNOSTIC_LAB -> {
+                                DiagnosticLabScreen(
+                                    diagnostics = diagnostics,
+                                    atmosphereBitmap = atmosphereBitmap,
+                                    onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
                                 )
                             }
                         }
@@ -148,8 +160,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        viewModel.startOrientationTracking()
+    }
+
     override fun onPause() {
         super.onPause()
+        viewModel.stopOrientationTracking()
         viewModel.closeCamera()
     }
 }

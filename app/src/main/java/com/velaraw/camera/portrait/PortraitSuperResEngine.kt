@@ -4,9 +4,12 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
 import android.graphics.ColorSpace
+import android.graphics.Matrix
 import android.graphics.Rect
 import androidx.exifinterface.media.ExifInterface
+import com.velaraw.camera.camera.NeutralToneProcessor
 import com.velaraw.camera.data.FocalPreset
+import com.velaraw.camera.data.ResolutionClass
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -20,13 +23,14 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
- * Memory-safe 64MP (6936×9248 portrait / 9248×6936 landscape) 3x Portrait reconstruction engine.
+ * Memory-safe, honesty-first 3x Portrait reconstruction engine.
  *
- * - Native 64MP HAL path: Reads the exact 4:3 / 3x ROI via BitmapRegionDecoder without double-allocating.
- * - 16MP HAL fallback path (e.g. OnePlus CPH2381): Registers a 4-frame burst with coarse-to-fine
- *   native-patch parabolic sub-pixel alignment, fuses onto a 2x super-resolution grid with drizzle
- *   proximity weighting + MAD ghost rejection, and applies the focal center crop cleanly so facial
- *   texture and edges remain crisp on the final 64MP 3:4 canvas.
+ * - Native 64MP HAL path: Reads exact 4:3 / 3x ROI via BitmapRegionDecoder -> [ResolutionClass.NATIVE_64MP].
+ * - 16MP HAL path (e.g. OnePlus CPH2381): Registers a 4-frame burst with coarse-to-fine native-patch
+ *   sub-pixel alignment + 32×32 dilated tile motion rejection, merges onto a 2x SR grid (honest
+ *   ~7.1MP `2312×3082` instead of blindly stretching 1.78MP to 256MB 64MP), and verifies Laplacian
+ *   sharpness against the sharpest single Catmull-Rom frame before accepting SR.
+ * - Handles all 4 gravity-locked orientations cleanly without double rotation or unintended mirroring.
  */
 object PortraitSuperResEngine {
 
@@ -38,6 +42,7 @@ object PortraitSuperResEngine {
     data class PortraitGeometry(
         val rawWidth: Int,
         val rawHeight: Int,
+        val exifOrientation: Int,
         val rotationDegrees: Int,
         val isPortrait: Boolean,
         val targetWidth: Int,
@@ -52,16 +57,20 @@ object PortraitSuperResEngine {
         val srRoiBitmap: Bitmap,
         val geometry: PortraitGeometry,
         val framesMerged: Int,
-        val usedNative64Mp: Boolean
+        val usedNative64Mp: Boolean,
+        val resolutionClass: ResolutionClass,
+        val sourceResolutionLabel: String,
+        val srMergeMs: Long,
+        val fallbackReason: String? = null
     )
 
     /**
-     * Reads true pixel dimensions & EXIF orientation strictly for the 3x Portrait JPEG pipeline.
-     * Leaves DNG orientation handling completely untouched.
+     * Reads true pixel dimensions & EXIF orientation strictly for the Portrait JPEG pipeline,
+     * synchronized with the capture-time locked gravity rotation without double-rotating.
      */
     fun inspectGeometry(
         jpegBytes: ByteArray,
-        sensorOrientation: Int,
+        expectedCaptureRotationDegrees: Int,
         focalPreset: FocalPreset,
         alreadyAppliedZoom: Float
     ): PortraitGeometry {
@@ -77,23 +86,21 @@ object PortraitSuperResEngine {
             )
         }.getOrDefault(ExifInterface.ORIENTATION_UNDEFINED)
 
+        val normExpected = ((expectedCaptureRotationDegrees % 360) + 360) % 360
         val rotationDegrees = when (exifOrientation) {
-            ExifInterface.ORIENTATION_ROTATE_90 -> 90
+            ExifInterface.ORIENTATION_ROTATE_90, ExifInterface.ORIENTATION_TRANSPOSE -> 90
             ExifInterface.ORIENTATION_ROTATE_180 -> 180
-            ExifInterface.ORIENTATION_ROTATE_270 -> 270
-            else -> if (rawW > rawH && (sensorOrientation == 90 || sensorOrientation == 270)) {
-                sensorOrientation
-            } else {
-                0
+            ExifInterface.ORIENTATION_ROTATE_270, ExifInterface.ORIENTATION_TRANSVERSE -> 270
+            ExifInterface.ORIENTATION_UNDEFINED -> {
+                // Only rotate if HAL left raw landscape pixels without EXIF tag for a 90/270 capture.
+                if (rawW > rawH && (normExpected == 90 || normExpected == 270)) normExpected else 0
             }
+            else -> 0 // ORIENTATION_NORMAL: HAL already rotated pixels physically.
         }
 
         val orientedW = if (rotationDegrees == 90 || rotationDegrees == 270) rawH else rawW
         val orientedH = if (rotationDegrees == 90 || rotationDegrees == 270) rawW else rawH
         val isPortrait = orientedH >= orientedW
-
-        val targetW = if (isPortrait) TARGET_SHORT_EDGE_64MP else TARGET_LONG_EDGE_64MP
-        val targetH = if (isPortrait) TARGET_LONG_EDGE_64MP else TARGET_SHORT_EDGE_64MP
 
         // First enforce strict 4:3 / 3:4 aspect ratio inside raw sensor frame so sides are never distorted.
         val rawLong = maxOf(rawW, rawH).toFloat()
@@ -124,9 +131,22 @@ object PortraitSuperResEngine {
         val roiLeft = ((rawW - roiW) * 0.5f).coerceAtLeast(0f)
         val roiTop = ((rawH - roiH) * 0.5f).coerceAtLeast(0f)
 
+        val isNative64 = rawW.toLong() * rawH.toLong() >= 48_000_000L
+        val rawRoiOrientedW = if (rotationDegrees == 90 || rotationDegrees == 270) roiH else roiW
+        val rawRoiOrientedH = if (rotationDegrees == 90 || rotationDegrees == 270) roiW else roiH
+        val scale = if (isNative64) 1.0f else 2.0f
+        var targetW = (rawRoiOrientedW * scale).roundToInt().coerceIn(256, 3082)
+        var targetH = (rawRoiOrientedH * scale).roundToInt().coerceIn(256, 3082)
+        if (isPortrait) {
+            targetW = ((targetH * 3f) / 4f).roundToInt().coerceAtLeast(192)
+        } else {
+            targetH = ((targetW * 3f) / 4f).roundToInt().coerceAtLeast(192)
+        }
+
         return PortraitGeometry(
             rawWidth = rawW,
             rawHeight = rawH,
+            exifOrientation = exifOrientation,
             rotationDegrees = rotationDegrees,
             isPortrait = isPortrait,
             targetWidth = targetW,
@@ -139,36 +159,89 @@ object PortraitSuperResEngine {
     }
 
     /**
-     * Reconstructs a crisp, oriented, super-resolved ROI bitmap from 1–4 JPEG burst frames
-     * with minimal peak RAM (region-decoded patches only; zero full 4x64MB allocations).
+     * Rapidly extracts an upright ~960px preview ROI directly from frame 0 for 2–4s progressive
+     * gallery delivery without touching the full burst or waiting on SR registration.
+     */
+    suspend fun extractFastPreviewBitmap(
+        jpegBytes: ByteArray,
+        expectedCaptureRotationDegrees: Int,
+        focalPreset: FocalPreset,
+        alreadyAppliedZoom: Float,
+        maxLongEdge: Int = 960
+    ): Pair<Bitmap, PortraitGeometry>? = withContext(Dispatchers.Default) {
+        val geom = inspectGeometry(jpegBytes, expectedCaptureRotationDegrees, focalPreset, alreadyAppliedZoom)
+        val cropRect = Rect(
+            floor(geom.roiLeft).toInt().coerceIn(0, geom.rawWidth - 1),
+            floor(geom.roiTop).toInt().coerceIn(0, geom.rawHeight - 1),
+            (floor(geom.roiLeft + geom.roiWidth).toInt() + 1).coerceIn(1, geom.rawWidth),
+            (floor(geom.roiTop + geom.roiHeight).toInt() + 1).coerceIn(1, geom.rawHeight)
+        )
+        val sample = computePatchSampleSize(cropRect.width(), cropRect.height(), maxLongEdge)
+        val opts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
+            inSampleSize = sample
+        }
+        val decoder = runCatching { BitmapRegionDecoder.newInstance(jpegBytes, 0, jpegBytes.size) }.getOrNull()
+        val decoded = if (decoder != null) {
+            try {
+                decoder.decodeRegion(cropRect, opts)
+            } catch (_: Throwable) {
+                null
+            } finally {
+                decoder.recycle()
+            }
+        } else {
+            null
+        } ?: return@withContext null
+
+        val upright = applyExifOrientationTransform(decoded, geom.exifOrientation, geom.rotationDegrees)
+        val longEdge = maxOf(upright.width, upright.height)
+        val finalPreview = if (longEdge > maxLongEdge) {
+            val scale = maxLongEdge.toFloat() / longEdge.toFloat()
+            val pw = (upright.width * scale).roundToInt().coerceAtLeast(128)
+            val ph = (upright.height * scale).roundToInt().coerceAtLeast(128)
+            Bitmap.createScaledBitmap(upright, pw, ph, true).also {
+                if (it !== upright && !upright.isRecycled) upright.recycle()
+            }
+        } else {
+            upright
+        }
+        val mutable = if (finalPreview.isMutable) finalPreview else {
+            finalPreview.copy(Bitmap.Config.ARGB_8888, true).also {
+                if (!finalPreview.isRecycled) finalPreview.recycle()
+            }
+        }
+        NeutralToneProcessor.analyzeAndCalibrate(mutable, applyMicroContrast = false)
+        mutable to geom
+    }
+
+    /**
+     * Reconstructs a crisp, oriented, quality-verified ROI bitmap from 1–4 JPEG burst frames.
+     * Compares SR Laplacian sharpness against the sharpest single Catmull-Rom frame and falls
+     * back cleanly whenever merging would reduce real visible detail.
      */
     suspend fun buildSuperResRoi(
         jpegFrames: List<ByteArray>,
-        sensorOrientation: Int,
+        expectedCaptureRotationDegrees: Int,
         focalPreset: FocalPreset,
-        alreadyAppliedZoom: Float
+        alreadyAppliedZoom: Float,
+        maxIntermediateLongEdge: Int = 3082
     ): SuperResResult = withContext(Dispatchers.Default) {
+        val t0 = System.nanoTime()
         val refBytes = jpegFrames.first()
-        val geom = inspectGeometry(refBytes, sensorOrientation, focalPreset, alreadyAppliedZoom)
+        val geom = inspectGeometry(refBytes, expectedCaptureRotationDegrees, focalPreset, alreadyAppliedZoom)
         val isNative64 = geom.rawWidth.toLong() * geom.rawHeight.toLong() >= 48_000_000L
+        val srcMpLabel = String.format(
+            java.util.Locale.US,
+            "%d×%d (%.1fMP)",
+            geom.rawWidth,
+            geom.rawHeight,
+            (geom.rawWidth.toLong() * geom.rawHeight.toLong()) / 1_000_000.0
+        )
 
-        // Compute oriented 2x super-resolution ROI dimensions (capped safely at ~3082px long edge
-        // for fast, OOM-free intermediate processing before crisp 64MP tile compositing).
-        val rawRoiOrientedW = if (geom.rotationDegrees == 90 || geom.rotationDegrees == 270) geom.roiHeight else geom.roiWidth
-        val rawRoiOrientedH = if (geom.rotationDegrees == 90 || geom.rotationDegrees == 270) geom.roiWidth else geom.roiHeight
-        val srScale = if (isNative64) 1.0f else 2.0f
-        var srW = (rawRoiOrientedW * srScale).roundToInt().coerceAtLeast(256)
-        var srH = (rawRoiOrientedH * srScale).roundToInt().coerceAtLeast(256)
-
-        val maxIntermediateLongEdge = 3082
-        val currentLong = maxOf(srW, srH)
-        if (currentLong > maxIntermediateLongEdge) {
-            val fit = maxIntermediateLongEdge.toFloat() / currentLong.toFloat()
-            srW = (srW * fit).roundToInt().coerceAtLeast(256)
-            srH = (srH * fit).roundToInt().coerceAtLeast(256)
-        }
-
-        // Enforce exact 3:4 / 4:3 geometry on SR working buffer.
+        var srW = geom.targetWidth.coerceAtMost(maxIntermediateLongEdge)
+        var srH = geom.targetHeight.coerceAtMost(maxIntermediateLongEdge)
         if (geom.isPortrait) {
             srW = ((srH * 3f) / 4f).roundToInt().coerceAtLeast(192)
         } else {
@@ -187,7 +260,7 @@ object PortraitSuperResEngine {
             listOf(SubPixelShift(0f, 0f))
         }
 
-        // Compute padded region bounding box needed across all shifted burst frames (tiny ROI slice!).
+        // Compute padded region bounding box needed across all shifted burst frames (tight ROI slice).
         val maxAbsDx = shifts.maxOfOrNull { abs(it.dx) }?.toInt()?.plus(4) ?: 4
         val maxAbsDy = shifts.maxOfOrNull { abs(it.dy) }?.toInt()?.plus(4) ?: 4
 
@@ -198,7 +271,6 @@ object PortraitSuperResEngine {
             (floor(geom.roiTop + geom.roiHeight).toInt() + maxAbsDy + 2).coerceIn(1, geom.rawHeight)
         )
 
-        // Decode ONLY the tight ROI patch per frame (e.g., ~1541x1156 -> ~7MB per frame instead of 64MB!).
         val patchW = cropRect.width().coerceAtLeast(1)
         val patchH = cropRect.height().coerceAtLeast(1)
         val patchDownSample = computePatchSampleSize(patchW, patchH, maxPatchEdge = 2400)
@@ -215,9 +287,8 @@ object PortraitSuperResEngine {
         for (i in activeFrames.indices) {
             val bytes = activeFrames[i]
             val decoder = runCatching {
-                BitmapRegionDecoder.newInstance(bytes, 0, bytes.size, false)
-            }.getOrNull()
-            if (decoder == null) continue
+                BitmapRegionDecoder.newInstance(bytes, 0, bytes.size)
+            }.getOrNull() ?: continue
             val bmp = try {
                 decoder.decodeRegion(cropRect, patchOpts)
             } catch (_: Throwable) {
@@ -241,7 +312,6 @@ object PortraitSuperResEngine {
         }
 
         if (decodedPatches.isEmpty()) {
-            // Emergency fallback: decode sharpest reference frame downsampled cleanly.
             val fallbackOpts = BitmapFactory.Options().apply {
                 inPreferredConfig = Bitmap.Config.ARGB_8888
                 inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
@@ -249,17 +319,25 @@ object PortraitSuperResEngine {
             }
             val rawBmp = BitmapFactory.decodeByteArray(activeFrames.first(), 0, activeFrames.first().size, fallbackOpts)
                 ?: throw IllegalStateException("Unable to decode portrait JPEG frame")
-            val rotated = if (geom.rotationDegrees != 0) {
-                val m = android.graphics.Matrix().apply { postRotate(geom.rotationDegrees.toFloat()) }
-                Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, m, true).also {
-                    if (it !== rawBmp) rawBmp.recycle()
-                }
-            } else {
-                rawBmp
+            val oriented = applyExifOrientationTransform(rawBmp, geom.exifOrientation, geom.rotationDegrees)
+            val scaled = Bitmap.createScaledBitmap(oriented, srW, srH, true).also {
+                if (it !== oriented && !oriented.isRecycled) oriented.recycle()
             }
-            val scaled = Bitmap.createScaledBitmap(rotated, srW, srH, true)
-            if (scaled !== rotated) rotated.recycle()
-            return@withContext SuperResResult(scaled, geom, 1, isNative64)
+            val mutable = if (scaled.isMutable) scaled else scaled.copy(Bitmap.Config.ARGB_8888, true).also {
+                if (!scaled.isRecycled) scaled.recycle()
+            }
+            NeutralToneProcessor.analyzeAndCalibrate(mutable, applyMicroContrast = true)
+            val elapsedMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+            return@withContext SuperResResult(
+                srRoiBitmap = mutable,
+                geometry = geom,
+                framesMerged = 1,
+                usedNative64Mp = isNative64,
+                resolutionClass = if (isNative64) ResolutionClass.NATIVE_64MP else ResolutionClass.UPSCALED_FROM_16MP,
+                sourceResolutionLabel = srcMpLabel,
+                srMergeMs = elapsedMs,
+                fallbackReason = "Region decode fallback"
+            )
         }
 
         val scaleXToPatch = actualPatchW.toFloat() / patchW.toFloat()
@@ -422,12 +500,138 @@ object PortraitSuperResEngine {
         )
         srBitmap.setPixels(outPixels, 0, srW, 0, 0, srW, srH)
 
+        // Quality-aware comparison: if multi-frame SR reduced real high-frequency detail vs the
+        // sharpest single Catmull-Rom frame, retain the sharpest single frame cleanly.
+        var finalBitmap = srBitmap
+        var finalFramesMerged = framesMergedCount
+        var fallbackReason: String? = if (framesMergedCount == 1 && rawFrames.size > 1) {
+            "Motion/shake rejected burst"
+        } else null
+
+        if (framesMergedCount > 1) {
+            val singlePixels = IntArray(srW * srH)
+            val invSrWm1 = 1f / (srW - 1).coerceAtLeast(1)
+            val invSrHm1 = 1f / (srH - 1).coerceAtLeast(1)
+            val refOnly = refPatch
+            for (oy in 0 until srH) {
+                val v = oy * invSrHm1
+                val outRow = oy * srW
+                for (ox in 0 until srW) {
+                    val u = ox * invSrWm1
+                    val rawU: Float
+                    val rawV: Float
+                    when (geom.rotationDegrees) {
+                        90 -> { rawU = v; rawV = 1f - u }
+                        270 -> { rawU = 1f - v; rawV = u }
+                        180 -> { rawU = 1f - u; rawV = 1f - v }
+                        else -> { rawU = u; rawV = v }
+                    }
+                    val refPx = ((geom.roiLeft + rawU * (geom.roiWidth - 1f)) - cropRect.left) * scaleXToPatch
+                    val refPy = ((geom.roiTop + rawV * (geom.roiHeight - 1f)) - cropRect.top) * scaleYToPatch
+                    singlePixels[outRow + ox] = sampleCatmullRom(refOnly, actualPatchW, actualPatchH, refPx, refPy)
+                }
+            }
+            val srSharp = computeLaplacianSharpness(outPixels, srW, srH)
+            val singleSharp = computeLaplacianSharpness(singlePixels, srW, srH)
+            if (srSharp < singleSharp * 0.96) {
+                srBitmap.setPixels(singlePixels, 0, srW, 0, 0, srW, srH)
+                finalFramesMerged = 1
+                fallbackReason = "Single frame sharper than SR"
+            }
+        }
+
+        // Apply horizontal/vertical flip strictly if HAL wrote mirrored EXIF flags.
+        val orientedFinal = when (geom.exifOrientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL,
+            ExifInterface.ORIENTATION_TRANSPOSE,
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                val m = Matrix().apply { postScale(-1f, 1f) }
+                Bitmap.createBitmap(finalBitmap, 0, 0, finalBitmap.width, finalBitmap.height, m, false).also {
+                    if (it !== finalBitmap && !finalBitmap.isRecycled) finalBitmap.recycle()
+                }
+            }
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
+                val m = Matrix().apply { postScale(1f, -1f) }
+                Bitmap.createBitmap(finalBitmap, 0, 0, finalBitmap.width, finalBitmap.height, m, false).also {
+                    if (it !== finalBitmap && !finalBitmap.isRecycled) finalBitmap.recycle()
+                }
+            }
+            else -> finalBitmap
+        }
+
+        val mutableForTone = if (orientedFinal.isMutable) orientedFinal else {
+            orientedFinal.copy(Bitmap.Config.ARGB_8888, true).also {
+                if (!orientedFinal.isRecycled) orientedFinal.recycle()
+            }
+        }
+        // Calibrate companion portrait render ONLY (never modifies untouched linear .dng RAW).
+        NeutralToneProcessor.analyzeAndCalibrate(mutableForTone, applyMicroContrast = true)
+
+        val resClass = when {
+            isNative64 -> ResolutionClass.NATIVE_64MP
+            finalFramesMerged > 1 -> ResolutionClass.RECONSTRUCTED_SR
+            else -> ResolutionClass.UPSCALED_FROM_16MP
+        }
+        val elapsedMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+
         SuperResResult(
-            srRoiBitmap = srBitmap,
+            srRoiBitmap = mutableForTone,
             geometry = geom,
-            framesMerged = framesMergedCount,
-            usedNative64Mp = isNative64
+            framesMerged = finalFramesMerged,
+            usedNative64Mp = isNative64,
+            resolutionClass = resClass,
+            sourceResolutionLabel = srcMpLabel,
+            srMergeMs = elapsedMs,
+            fallbackReason = fallbackReason
         )
+    }
+
+    private fun computeLaplacianSharpness(pixels: IntArray, w: Int, h: Int): Double {
+        if (w < 8 || h < 8) return 0.0
+        val x0 = (w * 0.25f).toInt().coerceAtLeast(1)
+        val x1 = (w * 0.75f).toInt().coerceAtMost(w - 2)
+        val y0 = (h * 0.20f).toInt().coerceAtLeast(1)
+        val y1 = (h * 0.75f).toInt().coerceAtMost(h - 2)
+        var energy = 0.0
+        var count = 0
+        var y = y0
+        while (y <= y1) {
+            val row = y * w
+            var x = x0
+            while (x <= x1) {
+                val c = pixels[row + x]
+                val lC = (((c shr 16) and 0xFF) * 77 + ((c shr 8) and 0xFF) * 150 + (c and 0xFF) * 29) shr 8
+                val lL = (((pixels[row + x - 1] shr 16) and 0xFF) * 77 + ((pixels[row + x - 1] shr 8) and 0xFF) * 150 + (pixels[row + x - 1] and 0xFF) * 29) shr 8
+                val lR = (((pixels[row + x + 1] shr 16) and 0xFF) * 77 + ((pixels[row + x + 1] shr 8) and 0xFF) * 150 + (pixels[row + x + 1] and 0xFF) * 29) shr 8
+                val lU = (((pixels[row - w + x] shr 16) and 0xFF) * 77 + ((pixels[row - w + x] shr 8) and 0xFF) * 150 + (pixels[row - w + x] and 0xFF) * 29) shr 8
+                val lD = (((pixels[row + w + x] shr 16) and 0xFF) * 77 + ((pixels[row + w + x] shr 8) and 0xFF) * 150 + (pixels[row + w + x] and 0xFF) * 29) shr 8
+                val lap = 4 * lC - lL - lR - lU - lD
+                energy += (lap * lap).toDouble()
+                count++
+                x += 2
+            }
+            y += 2
+        }
+        return if (count > 0) energy / count else 0.0
+    }
+
+    private fun applyExifOrientationTransform(bmp: Bitmap, exifOrientation: Int, fallbackRotationDeg: Int): Bitmap {
+        val m = Matrix()
+        var needsTransform = true
+        when (exifOrientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> m.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> m.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> m.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> m.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> m.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> { m.postRotate(90f); m.postScale(-1f, 1f) }
+            ExifInterface.ORIENTATION_TRANSVERSE -> { m.postRotate(270f); m.postScale(-1f, 1f) }
+            else -> if (fallbackRotationDeg != 0) m.postRotate(fallbackRotationDeg.toFloat()) else needsTransform = false
+        }
+        if (!needsTransform) return bmp
+        return Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true).also {
+            if (it !== bmp && !bmp.isRecycled) bmp.recycle()
+        }
     }
 
     /**
@@ -640,7 +844,7 @@ object PortraitSuperResEngine {
         val nH = refPatchRect.height()
 
         val patchOpts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
-        val refDecoder = runCatching { BitmapRegionDecoder.newInstance(frames[0], 0, frames[0].size, false) }.getOrNull()
+        val refDecoder = runCatching { BitmapRegionDecoder.newInstance(frames[0], 0, frames[0].size) }.getOrNull()
             ?: return result
         val refNativeBmp = runCatching { refDecoder.decodeRegion(refPatchRect, patchOpts) }.getOrNull()
         refDecoder.recycle()
@@ -659,7 +863,7 @@ object PortraitSuperResEngine {
             val actualCdx = targetRect.left - refPatchRect.left
             val actualCdy = targetRect.top - refPatchRect.top
 
-            val kDec = runCatching { BitmapRegionDecoder.newInstance(frames[k], 0, frames[k].size, false) }.getOrNull()
+            val kDec = runCatching { BitmapRegionDecoder.newInstance(frames[k], 0, frames[k].size) }.getOrNull()
                 ?: continue
             val kBmp = runCatching { kDec.decodeRegion(targetRect, patchOpts) }.getOrNull()
             kDec.recycle()

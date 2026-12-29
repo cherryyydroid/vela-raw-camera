@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.velaraw.camera.VelaRawApp
 import com.velaraw.camera.data.ApertureStops
+import com.velaraw.camera.data.CaptureJobState
 import com.velaraw.camera.data.CapturedPhoto
 import com.velaraw.camera.data.ShutterStops
 import com.velaraw.camera.portrait.BokehRenderer
@@ -65,7 +66,8 @@ import kotlinx.coroutines.launch
 /**
  * Full-screen neutral preview screen over dynamic atmospheric blurred background.
  * Supports elastic drag-down dismissal, pinch-to-zoom, 3x Portrait Before/After toggle,
- * live AGSL aperture scrubbing (when depth map is saved), and direct Lightroom DNG handoff.
+ * live AGSL aperture & manual focus-plane scrubbing, persistent job status / retry,
+ * and direct Lightroom DNG handoff.
  */
 @Composable
 fun GalleryPreviewScreen(
@@ -75,7 +77,9 @@ fun GalleryPreviewScreen(
     onOpenLightroom: (CapturedPhoto) -> Unit,
     onOpenGallery: (CapturedPhoto) -> Unit,
     onDelete: (CapturedPhoto) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onRetryJob: ((String) -> Unit)? = null,
+    onOpenDiagnosticLab: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val mediaRepo = remember { (context.applicationContext as VelaRawApp).mediaStoreRepository }
@@ -89,13 +93,14 @@ fun GalleryPreviewScreen(
     var zoomScale by remember { mutableFloatStateOf(1f) }
     val dismissOffsetY = remember { Animatable(0f) }
 
-    // Interactive AGSL aperture preview when a saved depth map & unblurred frame exist.
+    // Interactive AGSL aperture & manual focus-plane preview when saved depth map & unblurred frame exist.
     var flatBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var depthBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var liveAperture by remember { mutableFloatStateOf(2.0f) }
+    var liveAperture by remember { mutableFloatStateOf(2.4f) }
+    var liveFocusPlane by remember { mutableFloatStateOf(0.94f) }
     var useLiveBokehPreview by remember { mutableStateOf(false) }
 
-    LaunchedEffect(photo.id) {
+    LaunchedEffect(photo.id, photo.unblurredUri, photo.depthUri) {
         if (photo.unblurredUri != null && photo.depthUri != null) {
             flatBitmap = mediaRepo.loadSampledBitmap(photo.unblurredUri, maxEdge = 1024)
             depthBitmap = mediaRepo.loadSampledBitmap(photo.depthUri, maxEdge = 512)
@@ -106,13 +111,14 @@ fun GalleryPreviewScreen(
         }
     }
 
-    val liveEffect = remember(depthBitmap, liveAperture, flatBitmap, useLiveBokehPreview) {
+    val liveEffect = remember(depthBitmap, liveAperture, liveFocusPlane, flatBitmap, useLiveBokehPreview) {
         if (useLiveBokehPreview && flatBitmap != null && depthBitmap != null) {
             BokehRenderer.createPreviewRenderEffect(
                 depthBitmap = depthBitmap!!,
                 width = flatBitmap!!.width,
                 height = flatBitmap!!.height,
-                fStop = liveAperture
+                fStop = liveAperture,
+                focalDepthOverride = liveFocusPlane
             )
         } else {
             null
@@ -241,17 +247,33 @@ fun GalleryPreviewScreen(
                     }
                 }
 
-                // Metadata badges
-                LiquidGlassCapsule(darkChrome = colors.isDark) {
-                    val label = buildString {
-                        if (photo.dngUri != null) append("DNG")
-                        if (photo.dngUri != null && !photo.mimeType.contains("dng")) append(" + NEUTRAL")
-                        if (photo.isPortrait) append(" · 3x PORTRAIT")
-                        if (photo.isMaxRes) append(" · MAX RES")
-                    }.ifEmpty { "NEUTRAL" }
+                // Metadata & Job State badge
+                val badgeBg = when (photo.jobState) {
+                    CaptureJobState.FAILED -> Color(0xFF8C1E1A)
+                    CaptureJobState.PROCESSING, CaptureJobState.PREVIEW_READY, CaptureJobState.FINAL_SAVING, CaptureJobState.RETRYING -> Color(0xFF1D3F66)
+                    else -> null
+                }
+                LiquidGlassCapsule(darkChrome = colors.isDark, accentTint = badgeBg) {
+                    val label = when (photo.jobState) {
+                        CaptureJobState.FAILED -> "FAILED · DNG SAFE"
+                        CaptureJobState.RAW_SAVED, CaptureJobState.PROCESSING, CaptureJobState.RETRYING -> "RENDERING PORTRAIT..."
+                        CaptureJobState.PREVIEW_READY -> "PREVIEW · FINALIZING..."
+                        CaptureJobState.FINAL_SAVING -> "SAVING FINAL..."
+                        CaptureJobState.CAPTURED -> "CAPTURED"
+                        CaptureJobState.COMPLETED -> buildString {
+                            if (photo.dngUri != null) append("DNG")
+                            if (photo.dngUri != null && !photo.mimeType.contains("dng")) append(" + ")
+                            val resBadge = photo.resolutionClass?.badge
+                            if (resBadge != null) append(resBadge)
+                            else if (!photo.mimeType.contains("dng")) append("NEUTRAL")
+                            if (photo.isPortrait) append(" · 3x")
+                        }.ifEmpty { "NEUTRAL" }
+                    }
                     BasicText(
                         text = label,
-                        style = typo.capsuleLabel.copy(color = colors.primaryText),
+                        style = typo.capsuleLabel.copy(
+                            color = if (badgeBg != null) Color.White else colors.primaryText
+                        ),
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
                     )
                 }
@@ -301,7 +323,7 @@ fun GalleryPreviewScreen(
                 }
             }
 
-            // Bottom metadata + AGSL aperture slider + Lightroom/Gallery action pills
+            // Bottom metadata + failure retry + AGSL aperture/focus-plane sliders + Lightroom/Gallery action pills
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -311,6 +333,39 @@ fun GalleryPreviewScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                if (photo.jobState == CaptureJobState.FAILED && photo.jobId != null && onRetryJob != null) {
+                    LiquidGlassSurface(
+                        shape = RoundedCornerShape(20.dp),
+                        darkChrome = true,
+                        accentTint = Color(0xFF4F1D1B),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            BasicText(
+                                text = photo.failureReason ?: "Portrait render failed (original DNG is safe)",
+                                style = typo.microTelemetry.copy(color = Color.White.copy(alpha = 0.9f)),
+                                modifier = Modifier.weight(1f).padding(end = 10.dp)
+                            )
+                            LiquidGlassCapsule(
+                                darkChrome = true,
+                                modifier = Modifier.springPressClickable(pressedScale = 0.93f) {
+                                    onRetryJob(photo.jobId)
+                                }
+                            ) {
+                                BasicText(
+                                    text = "Retry",
+                                    style = typo.microTelemetry.copy(color = Color.White),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
                 if (flatBitmap != null && depthBitmap != null) {
                     LiquidGlassSurface(
                         shape = RoundedCornerShape(20.dp),
@@ -319,7 +374,7 @@ fun GalleryPreviewScreen(
                     ) {
                         Column(
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -343,11 +398,33 @@ fun GalleryPreviewScreen(
                                 valueRange = 1.4f..16f,
                                 thumbSize = 18.dp
                             )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                BasicText(
+                                    text = "FOCUS PLANE",
+                                    style = typo.microTelemetry.copy(color = colors.secondaryText)
+                                )
+                                BasicText(
+                                    text = String.format(java.util.Locale.US, "%.2f", liveFocusPlane),
+                                    style = typo.microTelemetry.copy(color = colors.primaryText)
+                                )
+                            }
+                            GlassSlider(
+                                value = liveFocusPlane,
+                                onValueChange = {
+                                    useLiveBokehPreview = true
+                                    liveFocusPlane = it
+                                },
+                                valueRange = 0.08f..0.98f,
+                                thumbSize = 16.dp
+                            )
                         }
                     }
                 }
 
-                // Exposure telemetry pill
+                // Exposure & resolution telemetry pill
                 val details = buildList {
                     if (photo.width > 0 && photo.height > 0) add("${photo.width}×${photo.height}")
                     photo.focalEquivMm?.let { add("${it}mm") }
@@ -356,11 +433,28 @@ fun GalleryPreviewScreen(
                     photo.exposureTimeNs?.let { add(ShutterStops.format(it)) }
                 }.joinToString("  ·  ")
 
-                if (details.isNotEmpty()) {
-                    BasicText(
-                        text = if (showUnblurred) "FLAT UNBLURRED  ·  $details" else details,
-                        style = typo.microTelemetry.copy(color = colors.secondaryText)
-                    )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (details.isNotEmpty()) {
+                        BasicText(
+                            text = if (showUnblurred) "FLAT UNBLURRED  ·  $details" else details,
+                            style = typo.microTelemetry.copy(color = colors.secondaryText)
+                        )
+                    }
+                    if (photo.isPortrait && onOpenDiagnosticLab != null) {
+                        LiquidGlassCapsule(
+                            darkChrome = colors.isDark,
+                            modifier = Modifier.springPressClickable(pressedScale = 0.93f, onClick = onOpenDiagnosticLab)
+                        ) {
+                            BasicText(
+                                text = "Lab",
+                                style = typo.microTelemetry.copy(color = colors.primaryText),
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
                 }
 
                 Row(

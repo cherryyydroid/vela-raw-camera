@@ -137,6 +137,23 @@ object CameraCapabilities {
             else -> "EXTERNAL"
         }
 
+        val pixelArraySize = chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+        val activeArraySize = Size(activeArrayDefault.width(), activeArrayDefault.height())
+        val maxYuvSize = defaultMap?.getOutputSizes(ImageFormat.YUV_420_888)
+            ?.maxByOrNull { it.width.toLong() * it.height.toLong() }
+        val focalList = focalLengths?.toList() ?: emptyList()
+
+        // 3x Portrait dedicated probe: enforce strict 4:3 ratio (never 9:16 / 2160x3840) and
+        // inspect all back-facing logical + physical camera IDs and stream maps for native 64MP (9248x6936).
+        val portraitProbe = probePortrait4x3Stream(manager, chosenId, chars, backIds)
+        val hasNative64 = portraitProbe.native64MpSize != null
+        val portraitClassLabel = when {
+            hasNative64 -> "Native 64MP (${formatMegapixels(portraitProbe.native64MpSize)})"
+            portraitProbe.bestDefault4x3 != null ->
+                "Native 16MP-class Binned (${formatMegapixels(portraitProbe.bestDefault4x3)})"
+            else -> "Default Stream Fallback"
+        }
+
         val diagnostics = SensorDiagnostics(
             cameraId = chosenId,
             hardwareLevelLabel = hwLevel,
@@ -159,12 +176,16 @@ object CameraCapabilities {
             evStepFloat = evStepFloat,
             evRangeSteps = evRangeSteps,
             physicalAperture = physicalAperture,
-            focalLengthMm = focalLengthMm
+            focalLengthMm = focalLengthMm,
+            pixelArraySize = pixelArraySize,
+            activeArraySize = activeArraySize,
+            maxYuvSize = maxYuvSize,
+            allBackCameraIds = backIds,
+            physicalCameraIds = chars.physicalCameraIds.toList(),
+            availableFocalLengthsMm = focalList,
+            native64MpPortraitAccessible = hasNative64,
+            portraitStreamClassLabel = portraitClassLabel
         )
-
-        // 3x Portrait dedicated probe: enforce strict 4:3 ratio (never 9:16 / 2160x3840) and
-        // inspect all back-facing logical + physical camera IDs and stream maps for native 64MP (9248x6936).
-        val portraitProbe = probePortrait4x3Stream(manager, chosenId, chars, backIds)
 
         return CameraProfile(
             cameraId = chosenId,

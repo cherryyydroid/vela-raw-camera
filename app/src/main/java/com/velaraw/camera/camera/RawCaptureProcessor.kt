@@ -71,6 +71,72 @@ object RawCaptureProcessor {
         return rotateBitmap(rawBmp, rotationDegrees)
     }
 
+    fun decodeJpegUpright(
+        bytes: ByteArray,
+        expectedRotationDegrees: Int,
+        maxLongEdge: Int? = null
+    ): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val rawW = bounds.outWidth.coerceAtLeast(1)
+        val rawH = bounds.outHeight.coerceAtLeast(1)
+        var sample = 1
+        if (maxLongEdge != null) {
+            val maxDim = maxOf(rawW, rawH)
+            while (maxDim / sample > maxLongEdge * 2) {
+                sample *= 2
+            }
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val rawBmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+
+        val exifOrientation = runCatching {
+            androidx.exifinterface.media.ExifInterface(java.io.ByteArrayInputStream(bytes))
+                .getAttributeInt(
+                    androidx.exifinterface.media.ExifInterface.TAG_ORIENTATION,
+                    androidx.exifinterface.media.ExifInterface.ORIENTATION_UNDEFINED
+                )
+        }.getOrDefault(androidx.exifinterface.media.ExifInterface.ORIENTATION_UNDEFINED)
+
+        val matrix = Matrix()
+        var needsTransform = true
+        when (exifOrientation) {
+            androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            androidx.exifinterface.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            androidx.exifinterface.media.ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            androidx.exifinterface.media.ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            androidx.exifinterface.media.ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+            androidx.exifinterface.media.ExifInterface.ORIENTATION_UNDEFINED -> {
+                // Only apply expected rotation when raw pixels are still unrotated landscape for a 90/270 capture.
+                val normExp = ((expectedRotationDegrees % 360) + 360) % 360
+                if (rawW > rawH && (normExp == 90 || normExp == 270)) {
+                    matrix.postRotate(normExp.toFloat())
+                } else {
+                    needsTransform = false
+                }
+            }
+            else -> needsTransform = false // ORIENTATION_NORMAL: HAL already rotated pixels physically.
+        }
+
+        if (!needsTransform) return rawBmp
+        val transformed = Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, matrix, true)
+        if (transformed !== rawBmp) {
+            rawBmp.recycle()
+        }
+        return transformed
+    }
+
     fun rotateBitmap(bitmap: Bitmap, degrees: Int): Bitmap {
         val normalized = ((degrees % 360) + 360) % 360
         if (normalized == 0) return bitmap

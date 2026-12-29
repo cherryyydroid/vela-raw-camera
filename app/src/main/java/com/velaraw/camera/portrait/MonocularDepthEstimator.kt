@@ -28,13 +28,17 @@ class MonocularDepthEstimator(private val context: Context) {
         val values: FloatArray,
         val width: Int,
         val height: Int,
-        val inferenceMs: Long
+        val inferenceMs: Long,
+        val preprocessMs: Long = 0L,
+        val postprocessMs: Long = 0L,
+        val backendLabel: String = "CPU"
     )
 
     data class EngineStatus(
         val isNeuralActive: Boolean = false,
         val modelName: String = MODEL_DISPLAY_NAME,
-        val detail: String = "Checking asset..."
+        val detail: String = "Checking asset...",
+        val backendLabel: String = "CPU"
     ) {
         fun formatTelemetry(): String {
             return if (isNeuralActive) {
@@ -49,23 +53,22 @@ class MonocularDepthEstimator(private val context: Context) {
     private var ortEnv: OrtEnvironment? = null
     private var ortSession: OrtSession? = null
     private var inputName: String = "pixel_values"
-    private var backendLabel: String = "CPU"
+    @Volatile private var backendLabel: String = "CPU"
     private var initFailed: Boolean = false
 
     private val _status = MutableStateFlow(EngineStatus())
     val status: StateFlow<EngineStatus> = _status.asStateFlow()
+
+    val currentBackendLabel: String
+        get() = backendLabel
 
     /**
      * Verifies asset existence and initializes the ONNX Runtime session on a background thread
      * so Settings -> SENSOR TELEMETRY reports verified neural status immediately.
      */
     suspend fun warmupAndReportStatus(): EngineStatus = withContext(Dispatchers.IO) {
-        val session = ensureSession()
-        if (session != null) {
-            _status.value
-        } else {
-            _status.value
-        }
+        ensureSession()
+        _status.value
     }
 
     private fun ensureSession(): OrtSession? = synchronized(lock) {
@@ -92,7 +95,7 @@ class MonocularDepthEstimator(private val context: Context) {
             return null
         }
 
-        // Attempt 1: XNNPACK + ALL_OPT (fast on Snapdragon 695 ARM64 NEON).
+        // Attempt 1: XNNPACK + ALL_OPT (fast on Snapdragon 695 ARM64 NEON when ops are supported).
         val xnnAttempt = runCatching {
             val opts = OrtSession.SessionOptions().apply {
                 setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
@@ -133,7 +136,8 @@ class MonocularDepthEstimator(private val context: Context) {
         ortSession = createdSession
         _status.value = EngineStatus(
             isNeuralActive = true,
-            detail = "Loaded ($sizeMb, $backendLabel)"
+            detail = "Loaded ($sizeMb, $backendLabel)",
+            backendLabel = backendLabel
         )
         return createdSession
     }
@@ -164,26 +168,33 @@ class MonocularDepthEstimator(private val context: Context) {
     }
 
     /**
-     * Runs on-device Depth Anything V2 inference on an ALREADY upright RGB bitmap and
-     * bilinearly resizes D(x, y) to exact `(targetW, targetH)` matching upright orientation.
+     * Runs on-device Depth Anything V2 inference on an ALREADY upright RGB bitmap,
+     * preserving true aspect ratio rounded to ViT patch-14 multiples, using verified RGB NCHW
+     * ImageNet normalization, and bilinearly resizing D(x, y) to exact `(targetW, targetH)`.
      */
     suspend fun estimateDepth(
         uprightSource: Bitmap,
         targetW: Int,
-        targetH: Int
+        targetH: Int,
+        longEdgeInput: Int = 350
     ): RelativeDepthMap? = withContext(Dispatchers.Default) {
         val session = ensureSession() ?: return@withContext null
         val env = ortEnv ?: return@withContext null
 
-        val isPortrait = uprightSource.height >= uprightSource.width
-        val inW = if (isPortrait) 266 else 350
-        val inH = if (isPortrait) 350 else 266
+        val tPre0 = System.nanoTime()
+        val srcW = uprightSource.width.coerceAtLeast(1)
+        val srcH = uprightSource.height.coerceAtLeast(1)
+        val safeLong = ((longEdgeInput.coerceIn(224, 392) + 7) / 14) * 14
+        val scale = safeLong.toFloat() / maxOf(srcW, srcH).toFloat()
+        val inW = (((srcW * scale).toInt().coerceAtLeast(140) + 7) / 14) * 14
+        val inH = (((srcH * scale).toInt().coerceAtLeast(140) + 7) / 14) * 14
 
         val scaled = Bitmap.createScaledBitmap(uprightSource, inW, inH, true)
         val pixels = IntArray(inW * inH)
         scaled.getPixels(pixels, 0, inW, 0, 0, inW, inH)
         if (scaled !== uprightSource && !scaled.isRecycled) scaled.recycle()
 
+        // Explicit RGB NCHW ImageNet normalization (mean [0.485, 0.456, 0.406], std [0.229, 0.224, 0.225]).
         val planeSize = inW * inH
         val inputArray = FloatArray(3 * planeSize)
         val inv255 = 1f / 255f
@@ -200,14 +211,18 @@ class MonocularDepthEstimator(private val context: Context) {
             inputArray[planeSize + i] = (g - 0.456f) * invStdG
             inputArray[planeSize * 2 + i] = (b - 0.406f) * invStdB
         }
+        val preprocessMs = ((System.nanoTime() - tPre0) / 1_000_000L).coerceAtLeast(0L)
 
         val shape = longArrayOf(1L, 3L, inH.toLong(), inW.toLong())
-        val t0 = System.nanoTime()
+        val tInf0 = System.nanoTime()
 
         synchronized(lock) {
             val result = runCatching {
                 OnnxTensor.createTensor(env, FloatBuffer.wrap(inputArray), shape).use { inputTensor ->
                     session.run(mapOf(inputName to inputTensor)).use { results ->
+                        val inferMs = ((System.nanoTime() - tInf0) / 1_000_000L).coerceAtLeast(1L)
+                        val tPost0 = System.nanoTime()
+
                         val outTensor = results.get(0) as? OnnxTensor ?: return@use null
                         val outShape = outTensor.info.shape
                         val outH = if (outShape.size >= 2) outShape[outShape.size - 2].toInt().coerceAtLeast(1) else inH
@@ -220,18 +235,29 @@ class MonocularDepthEstimator(private val context: Context) {
                         val rawDepth = FloatArray(rawCount)
                         fb.get(rawDepth, 0, rawCount)
 
+                        // Depth Anything V2 outputs inverse depth / disparity (higher = closer).
                         val normalized = normalizePercentile2To98(rawDepth)
                         val resized = if (outW == targetW && outH == targetH) {
                             normalized
                         } else {
                             upsampleBilinear(normalized, outW, outH, targetW, targetH)
                         }
-                        val elapsedMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+                        val postMs = ((System.nanoTime() - tPost0) / 1_000_000L).coerceAtLeast(0L)
+                        val totalMs = preprocessMs + inferMs + postMs
                         _status.value = EngineStatus(
                             isNeuralActive = true,
-                            detail = "Active ($backendLabel, ${elapsedMs}ms)"
+                            detail = "Active ($backendLabel, ${inferMs}ms inf / ${totalMs}ms tot)",
+                            backendLabel = backendLabel
                         )
-                        RelativeDepthMap(resized, targetW, targetH, elapsedMs)
+                        RelativeDepthMap(
+                            values = resized,
+                            width = targetW,
+                            height = targetH,
+                            inferenceMs = inferMs,
+                            preprocessMs = preprocessMs,
+                            postprocessMs = postMs,
+                            backendLabel = backendLabel
+                        )
                     }
                 }
             }
@@ -239,7 +265,8 @@ class MonocularDepthEstimator(private val context: Context) {
                 val msg = err.message?.take(48) ?: err.javaClass.simpleName
                 _status.value = EngineStatus(
                     isNeuralActive = false,
-                    detail = "Inference error: $msg"
+                    detail = "Inference error: $msg",
+                    backendLabel = backendLabel
                 )
                 null
             }

@@ -68,7 +68,9 @@ fun SettingsScreen(
     onUpdateClearChem: ((ClearChemConfig) -> ClearChemConfig) -> Unit,
     onResetClearChem: () -> Unit,
     modifier: Modifier = Modifier,
-    depthEngineStatus: String = "Neural (Depth Anything V2 Small Q8) · Checking..."
+    depthEngineStatus: String = "Neural (Depth Anything V2 Small Q8) · Checking...",
+    gravityOrientationStatus: String = "TYPE_GRAVITY",
+    onOpenDiagnosticLab: (() -> Unit)? = null
 ) {
     val colors = LocalVelaColors.current
     val typo = LocalVelaType.current
@@ -244,7 +246,32 @@ fun SettingsScreen(
                     DiagnosticLine("ISO Range", "${diagnostics.isoRange.first} – ${diagnostics.isoRange.last}")
                     DiagnosticLine("Optics", "f/${diagnostics.physicalAperture} · ${String.format("%.1f", diagnostics.focalLengthMm)}mm native")
                     DiagnosticLine("Linear Tone Curve", if (diagnostics.supportsManualToneCurve) "Supported" else "Fallback")
+                    DiagnosticLine("Pixel Array", diagnostics.pixelArraySize?.let { "${it.width}×${it.height}" } ?: "Unknown")
+                    DiagnosticLine("Active Array", diagnostics.activeArraySize?.let { "${it.width}×${it.height}" } ?: "Unknown")
+                    DiagnosticLine("Back / Physical IDs", "${diagnostics.allBackCameraIds.joinToString()} / ${diagnostics.physicalCameraIds.joinToString().ifEmpty { "None" }}")
+                    DiagnosticLine("Max YUV Stream", diagnostics.maxYuvSize?.let { "${it.width}×${it.height}" } ?: "Unknown")
+                    DiagnosticLine("Portrait Stream", diagnostics.portraitStreamClassLabel)
+                    DiagnosticLine("Gravity Sensor", gravityOrientationStatus)
                     DiagnosticLine("Depth Engine", depthEngineStatus)
+                    if (onOpenDiagnosticLab != null) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        LiquidGlassCapsule(
+                            darkChrome = colors.isDark,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .springPressClickable(pressedScale = 0.96f, onClick = onOpenDiagnosticLab)
+                        ) {
+                            Box(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                BasicText(
+                                    text = "Open Portrait Diagnostic Lab",
+                                    style = typo.capsuleLabel.copy(color = colors.primaryText)
+                                )
+                            }
+                        }
+                    }
                 }
             }
 

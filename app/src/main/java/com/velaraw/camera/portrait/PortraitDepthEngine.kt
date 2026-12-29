@@ -20,8 +20,10 @@ import kotlin.math.abs
  *    normalized to 2nd–98th percentile and smoothed with a Fast RGB Guided Filter (radius ~14px)
  *    BEFORE computing Circle-of-Confusion so flat surfaces (signboards, walls) hold one consistent depth.
  * 2. ML Kit Subject Segmentation refined with 3-channel RGB Fast Guided Filter for crisp hair/shoulder matte.
- * 3. Strictly NO edge/Laplacian sharpness fallback: if the neural model is unavailable, falls back
- *    cleanly to ML Kit Subject Segmentation + guided alpha matting ONLY (zero fake patches).
+ * 3. Bounded LRU inference cache keyed by `jobId` so Fast Preview -> Final Render and Diagnostic Lab
+ *    reuse neural depth & matte with ZERO duplicate inference.
+ * 4. Strictly NO edge/Laplacian sharpness fallback: if neural model is unavailable, falls back cleanly
+ *    to ML Kit Subject Segmentation + guided alpha matting ONLY (zero fake patches).
  */
 class PortraitDepthEngine(context: Context? = null) {
 
@@ -31,10 +33,20 @@ class PortraitDepthEngine(context: Context? = null) {
         val height: Int,
         val usedMlKit: Boolean,
         val cocMap: FloatArray = FloatArray(0),
-        val focalDepth: Float = 0.94f,
+        val focalDepth: Float = 0.72f,
         val usedMonocularModel: Boolean = false,
         val subjectMatte: FloatArray? = null,
-        val engineTelemetry: String = "Fallback (ML Kit)"
+        val engineTelemetry: String = "Fallback (ML Kit)",
+        val rawDepth: FloatArray? = null,
+        val refinedDepth: FloatArray? = null,
+        val rawSubjectConf: FloatArray? = null,
+        val depthConfidence: FloatArray? = null,
+        val recommendedAperture: Float = 2.4f,
+        val depthInferenceMs: Long = 0L,
+        val segmentationMs: Long = 0L,
+        val guidedFilterMs: Long = 0L,
+        val cocMs: Long = 0L,
+        val backendLabel: String = "CPU"
     ) {
         /**
          * Exports a smooth continuous 8-bit grayscale focus-plane proximity map where
@@ -56,6 +68,31 @@ class PortraitDepthEngine(context: Context? = null) {
         }
     }
 
+    private data class CachedInference(
+        val width: Int,
+        val height: Int,
+        val rawDepth: FloatArray?,
+        val smoothDepth: FloatArray?,
+        val depthConfidence: FloatArray?,
+        val rawSubjectMask: FloatArray?,
+        val refinedMatte: FloatArray?,
+        val usedMlKit: Boolean,
+        val usedMono: Boolean,
+        val depthInferenceMs: Long,
+        val segmentationMs: Long,
+        val guidedFilterMs: Long,
+        val engineTelemetry: String,
+        val backendLabel: String,
+        val faceBounds: IntArray?
+    )
+
+    private val cacheLock = Any()
+    private val inferenceCache = object : LinkedHashMap<String, CachedInference>(4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedInference>?): Boolean {
+            return size > 2
+        }
+    }
+
     private val monocularEstimator: MonocularDepthEstimator? =
         context?.let { MonocularDepthEstimator(it.applicationContext) }
 
@@ -73,14 +110,36 @@ class PortraitDepthEngine(context: Context? = null) {
         return monocularEstimator?.warmupAndReportStatus()
     }
 
+    fun clearCacheEntry(cacheKey: String) {
+        synchronized(cacheLock) {
+            inferenceCache.remove(cacheKey)
+        }
+    }
+
     suspend fun computeDepthMap(
         source: Bitmap,
         edgeRefinementStrength: Float,
-        maxWorkEdge: Int = 1280,
-        fStop: Float = 2.0f,
+        maxWorkEdge: Int = 1024,
+        fStop: Float = 2.4f,
         tapFocusNorm: Pair<Float, Float>? = null,
-        rotationDegrees: Int = 0
+        rotationDegrees: Int = 0,
+        cacheKey: String? = null,
+        focusDepthOverride: Float? = null,
+        depthInputLongEdge: Int = 350
     ): DepthResult = withContext(Dispatchers.Default) {
+        // Fast path: reuse cached neural depth & matte if preview already computed them for this job!
+        if (cacheKey != null) {
+            val cached = synchronized(cacheLock) { inferenceCache[cacheKey] }
+            if (cached != null) {
+                return@withContext assembleDepthResultFromInference(
+                    cached = cached,
+                    fStop = fStop,
+                    tapFocusNorm = tapFocusNorm,
+                    focusDepthOverride = focusDepthOverride
+                )
+            }
+        }
+
         // 1. Guarantee TRUE upright display orientation BEFORE both neural depth and ML Kit segmentation.
         val normalizedRot = ((rotationDegrees % 360) + 360) % 360
         val uprightSource = if (normalizedRot != 0) {
@@ -90,7 +149,7 @@ class PortraitDepthEngine(context: Context? = null) {
             source
         }
 
-        val safeEdge = maxWorkEdge.coerceIn(320, 1440)
+        val safeEdge = maxWorkEdge.coerceIn(320, 1280)
         val scale = (safeEdge.toFloat() / maxOf(uprightSource.width, uprightSource.height)).coerceAtMost(1f)
         val w = (uprightSource.width * scale).toInt().coerceAtLeast(64)
         val h = (uprightSource.height * scale).toInt().coerceAtLeast(64)
@@ -102,10 +161,18 @@ class PortraitDepthEngine(context: Context? = null) {
 
         try {
             // (a) Offline neural monocular depth D(x, y) in [0..1] (2nd–98th percentile normalized).
-            val monoDepth = monocularEstimator?.estimateDepth(workBitmap, w, h)
+            val monoDepth = monocularEstimator?.estimateDepth(
+                uprightSource = workBitmap,
+                targetW = w,
+                targetH = h,
+                longEdgeInput = depthInputLongEdge
+            )
             val usedMono = monoDepth != null
+            val depthInfMs = monoDepth?.inferenceMs ?: 0L
+            val backendLabel = monoDepth?.backendLabel ?: (monocularEstimator?.currentBackendLabel ?: "CPU")
 
-            // (b) ML Kit human/subject confidence mask refined with 3-channel RGB Fast Guided Filter.
+            // (b) ML Kit human/subject confidence mask.
+            val tSeg0 = System.nanoTime()
             var usedMlKit = false
             val rawSegMask: FloatArray? = runCatching {
                 val input = InputImage.fromBitmap(workBitmap, 0)
@@ -128,7 +195,10 @@ class PortraitDepthEngine(context: Context? = null) {
                     null
                 }
             }.getOrNull()
+            val segMs = ((System.nanoTime() - tSeg0) / 1_000_000L).coerceAtLeast(0L)
 
+            // (c) RGB-guided filtering for hair/glasses matte AND smooth consistent depth planes.
+            val tGuided0 = System.nanoTime()
             val refinedMatte: FloatArray? = if (usedMlKit && rawSegMask != null) {
                 GuidedFilterRefiner.refine(
                     guideBitmap = workBitmap,
@@ -141,16 +211,8 @@ class PortraitDepthEngine(context: Context? = null) {
                 null
             }
 
-            val n = w * h
-            val fusedCoc = FloatArray(n)
-            val normalizedDepthOut = FloatArray(n)
-            var zFocus = 0.72f
-
-            if (usedMono && monoDepth != null) {
-                // Apply Fast Guided Filter (upright RGB guide, radius ~14px on working buffer)
-                // directly to the raw depth map BEFORE computing CoC so flat surfaces (signboards,
-                // walls) hold one smooth, consistent depth value with zero patchy sharp holes.
-                val smoothDepth = GuidedFilterRefiner.refine(
+            val smoothDepth: FloatArray? = if (usedMono && monoDepth != null) {
+                GuidedFilterRefiner.refine(
                     guideBitmap = workBitmap,
                     rawMask = monoDepth.values,
                     width = w,
@@ -159,85 +221,46 @@ class PortraitDepthEngine(context: Context? = null) {
                     radiusOverride = 14,
                     epsOverride = 0.008f
                 )
+            } else null
 
-                zFocus = resolveFocalDepth(
-                    guideBitmap = workBitmap,
-                    depth = smoothDepth,
-                    matte = refinedMatte,
-                    w = w,
-                    h = h,
-                    tapFocusNorm = tapFocusNorm
-                )
+            val depthConf: FloatArray? = if (smoothDepth != null && monoDepth != null) {
+                estimateDepthConfidence(monoDepth.values, smoothDepth, refinedMatte, w, h)
+            } else null
+            val guidedMs = ((System.nanoTime() - tGuided0) / 1_000_000L).coerceAtLeast(0L)
 
-                val dofDeadZone = BokehRenderer.dofDeadZoneForAperture(fStop)
-                val apertureGain = BokehRenderer.cocApertureGain(fStop)
-
-                for (i in 0 until n) {
-                    val d = smoothDepth[i]
-                    val signedDelta = d - zFocus // positive = closer than focus plane (foreground)
-                    val delta = abs(signedDelta)
-                    val rawCoc = ((delta - dofDeadZone) * apertureGain).coerceIn(0f, 1f)
-                    var monoCoc = rawCoc * rawCoc * (3f - 2f * rawCoc)
-
-                    // Keep foreground blur (closer than focus plane) gentle and smooth with no
-                    // abrupt horizontal band along the bottom ground edge.
-                    if (signedDelta > 0f) {
-                        monoCoc = (monoCoc * 0.45f).coerceAtMost(0.42f)
-                    }
-
-                    val coc = if (refinedMatte != null) {
-                        val m = refinedMatte[i]
-                        when {
-                            m >= 0.90f -> 0f
-                            m <= 0.08f -> monoCoc
-                            else -> {
-                                val subjectLock = ((m - 0.08f) / 0.82f).coerceIn(0f, 1f)
-                                val smoothLock = subjectLock * subjectLock * (3f - 2f * subjectLock)
-                                monoCoc * (1f - smoothLock)
-                            }
-                        }
-                    } else {
-                        monoCoc
-                    }
-
-                    fusedCoc[i] = coc.coerceIn(0f, 1f)
-                    val distFromPlane = abs(d - zFocus).coerceIn(0f, 1f)
-                    normalizedDepthOut[i] = if (refinedMatte != null && refinedMatte[i] >= 0.88f) {
-                        0.96f
-                    } else {
-                        (1f - distFromPlane * 1.15f).coerceIn(0f, 0.96f)
-                    }
-                }
-            } else if (refinedMatte != null) {
-                // Clean ML Kit Subject Segmentation + guided alpha matting ONLY fallback (NO edge/Laplacian
-                // heuristic and NO fake vertical background bands).
-                for (i in 0 until n) {
-                    val m = refinedMatte[i].coerceIn(0f, 1f)
-                    val bgCoc = (1f - m).coerceIn(0f, 1f)
-                    fusedCoc[i] = bgCoc * bgCoc * (3f - 2f * bgCoc)
-                    normalizedDepthOut[i] = m
-                }
-                zFocus = 0.94f
-            } else {
-                // No neural depth AND no ML Kit subject: leave frame completely sharp (zero fake blur holes).
-                fusedCoc.fill(0f)
-                normalizedDepthOut.fill(0.96f)
-                zFocus = 0.96f
-            }
-
+            val faceBounds = findPrimaryFaceBounds(workBitmap, w, h)
             val telemetryLabel = monocularEstimator?.status?.value?.formatTelemetry()
                 ?: if (usedMlKit) "Fallback (ML Kit)" else "Fallback (ML Kit) · No neural model"
 
-            DepthResult(
-                depthMap = normalizedDepthOut,
+            val cached = CachedInference(
                 width = w,
                 height = h,
+                rawDepth = monoDepth?.values,
+                smoothDepth = smoothDepth,
+                depthConfidence = depthConf,
+                rawSubjectMask = rawSegMask,
+                refinedMatte = refinedMatte,
                 usedMlKit = usedMlKit,
-                cocMap = fusedCoc,
-                focalDepth = zFocus,
-                usedMonocularModel = usedMono,
-                subjectMatte = refinedMatte,
-                engineTelemetry = telemetryLabel
+                usedMono = usedMono,
+                depthInferenceMs = depthInfMs,
+                segmentationMs = segMs,
+                guidedFilterMs = guidedMs,
+                engineTelemetry = telemetryLabel,
+                backendLabel = backendLabel,
+                faceBounds = faceBounds
+            )
+
+            if (cacheKey != null) {
+                synchronized(cacheLock) {
+                    inferenceCache[cacheKey] = cached
+                }
+            }
+
+            assembleDepthResultFromInference(
+                cached = cached,
+                fStop = fStop,
+                tapFocusNorm = tapFocusNorm,
+                focusDepthOverride = focusDepthOverride
             )
         } finally {
             if (workBitmap !== uprightSource && !workBitmap.isRecycled) {
@@ -249,15 +272,187 @@ class PortraitDepthEngine(context: Context? = null) {
         }
     }
 
+    private fun assembleDepthResultFromInference(
+        cached: CachedInference,
+        fStop: Float,
+        tapFocusNorm: Pair<Float, Float>?,
+        focusDepthOverride: Float?
+    ): DepthResult {
+        val tCoc0 = System.nanoTime()
+        val w = cached.width
+        val h = cached.height
+        val n = w * h
+        val smoothDepth = cached.smoothDepth
+        val refinedMatte = cached.refinedMatte
+        val fusedCoc = FloatArray(n)
+        val normalizedDepthOut = FloatArray(n)
+        var zFocus = 0.72f
+
+        val recommendedAperture = recommendApertureForFraming(cached.faceBounds, refinedMatte, w, h)
+
+        if (cached.usedMono && smoothDepth != null) {
+            zFocus = focusDepthOverride?.coerceIn(0.05f, 0.98f) ?: resolveFocalDepth(
+                faceBounds = cached.faceBounds,
+                depth = smoothDepth,
+                matte = refinedMatte,
+                w = w,
+                h = h,
+                tapFocusNorm = tapFocusNorm
+            )
+
+            val dofDeadZone = BokehRenderer.dofDeadZoneForAperture(fStop)
+            val apertureGain = BokehRenderer.cocApertureGain(fStop)
+
+            for (i in 0 until n) {
+                val d = smoothDepth[i]
+                val signedDelta = d - zFocus // positive = closer than focus plane (foreground)
+                val delta = abs(signedDelta)
+                val rawCoc = ((delta - dofDeadZone) * apertureGain).coerceIn(0f, 1f)
+                var monoCoc = rawCoc * rawCoc * (3f - 2f * rawCoc)
+
+                // Keep foreground blur (closer than focus plane) gentle and smooth with no bottom seam.
+                if (signedDelta > 0f) {
+                    monoCoc = (monoCoc * 0.45f).coerceAtMost(0.42f)
+                }
+
+                // Protect sharp hair/glasses/body boundaries with continuous matte without flattening
+                // true geometric depth across the body inside normalizedDepthOut.
+                val coc = if (refinedMatte != null && focusDepthOverride == null) {
+                    val m = refinedMatte[i]
+                    when {
+                        m >= 0.90f -> 0f
+                        m <= 0.08f -> monoCoc
+                        else -> {
+                            val subjectLock = ((m - 0.08f) / 0.82f).coerceIn(0f, 1f)
+                            val smoothLock = subjectLock * subjectLock * (3f - 2f * subjectLock)
+                            monoCoc * (1f - smoothLock)
+                        }
+                    }
+                } else {
+                    monoCoc
+                }
+
+                fusedCoc[i] = coc.coerceIn(0f, 1f)
+                // Preserve natural continuous relative depth (nose -> shoulder -> wall -> trees).
+                normalizedDepthOut[i] = d.coerceIn(0f, 1f)
+            }
+        } else if (refinedMatte != null) {
+            // Clean ML Kit Subject Segmentation + guided alpha matting ONLY fallback (NO fake patches).
+            for (i in 0 until n) {
+                val m = refinedMatte[i].coerceIn(0f, 1f)
+                val bgCoc = (1f - m).coerceIn(0f, 1f)
+                fusedCoc[i] = bgCoc * bgCoc * (3f - 2f * bgCoc)
+                normalizedDepthOut[i] = m
+            }
+            zFocus = 0.94f
+        } else {
+            fusedCoc.fill(0f)
+            normalizedDepthOut.fill(0.96f)
+            zFocus = 0.96f
+        }
+
+        val cocMs = ((System.nanoTime() - tCoc0) / 1_000_000L).coerceAtLeast(0L)
+        return DepthResult(
+            depthMap = normalizedDepthOut,
+            width = w,
+            height = h,
+            usedMlKit = cached.usedMlKit,
+            cocMap = fusedCoc,
+            focalDepth = zFocus,
+            usedMonocularModel = cached.usedMono,
+            subjectMatte = refinedMatte,
+            engineTelemetry = cached.engineTelemetry,
+            rawDepth = cached.rawDepth,
+            refinedDepth = smoothDepth,
+            rawSubjectConf = cached.rawSubjectMask,
+            depthConfidence = cached.depthConfidence,
+            recommendedAperture = recommendedAperture,
+            depthInferenceMs = cached.depthInferenceMs,
+            segmentationMs = cached.segmentationMs,
+            guidedFilterMs = cached.guidedFilterMs,
+            cocMs = cocMs,
+            backendLabel = cached.backendLabel
+        )
+    }
+
+    /**
+     * Estimates per-pixel relative depth confidence [0..1] from raw-vs-guided residual agreement
+     * and subject boundary consistency (high inside smooth surfaces & confident subjects, lower
+     * along thin uncertain depth discontinuities).
+     */
+    private fun estimateDepthConfidence(
+        raw: FloatArray,
+        smooth: FloatArray,
+        matte: FloatArray?,
+        w: Int,
+        h: Int
+    ): FloatArray {
+        val n = w * h
+        val conf = FloatArray(n)
+        for (i in 0 until n) {
+            val residual = abs(raw[i] - smooth[i])
+            val agreement = (1f - residual * 4.0f).coerceIn(0.15f, 1.0f)
+            val m = matte?.get(i)
+            val edgeBoost = when {
+                m == null -> agreement
+                m >= 0.90f || m <= 0.10f -> (agreement * 0.7f + 0.3f).coerceAtMost(1f)
+                else -> (agreement * 0.65f).coerceIn(0.15f, 0.85f)
+            }
+            conf[i] = edgeBoost
+        }
+        return conf
+    }
+
+    /**
+     * Suggests honest perceptual aperture defaults based on subject framing:
+     * - Chest-up portrait: f/2.6
+     * - Half-body portrait: f/2.4
+     * - Full-body / distant subject: f/1.8
+     */
+    private fun recommendApertureForFraming(
+        faceBounds: IntArray?,
+        matte: FloatArray?,
+        w: Int,
+        h: Int
+    ): Float {
+        if (faceBounds != null) {
+            val faceHFrac = (faceBounds[3] - faceBounds[1]).toFloat() / h.coerceAtLeast(1)
+            return when {
+                faceHFrac >= 0.24f -> 2.6f
+                faceHFrac >= 0.14f -> 2.4f
+                else -> 1.8f
+            }
+        }
+        if (matte != null) {
+            var count = 0
+            val step = (minOf(w, h) / 48).coerceAtLeast(1)
+            var total = 0
+            var y = 0
+            while (y < h) {
+                val row = y * w
+                var x = 0
+                while (x < w) {
+                    if (matte[row + x] >= 0.5f) count++
+                    total++
+                    x += step
+                }
+                y += step
+            }
+            val frac = if (total > 0) count.toFloat() / total else 0f
+            return if (frac >= 0.32f) 2.4f else 1.8f
+        }
+        return 2.4f
+    }
+
     private fun resolveFocalDepth(
-        guideBitmap: Bitmap,
+        faceBounds: IntArray?,
         depth: FloatArray,
         matte: FloatArray?,
         w: Int,
         h: Int,
         tapFocusNorm: Pair<Float, Float>?
     ): Float {
-        // Priority 1: User tap-to-focus coordinates.
+        // Priority 1: User tap-to-focus coordinates (mapped to portrait ROI).
         if (tapFocusNorm != null) {
             val tx = (tapFocusNorm.first.coerceIn(0.05f, 0.95f) * (w - 1)).toInt()
             val ty = (tapFocusNorm.second.coerceIn(0.05f, 0.95f) * (h - 1)).toInt()
@@ -267,7 +462,6 @@ class PortraitDepthEngine(context: Context? = null) {
         }
 
         // Priority 2: Median depth across detected face box.
-        val faceBounds = findPrimaryFaceBounds(guideBitmap, w, h)
         if (faceBounds != null) {
             val (x0, y0, x1, y1) = faceBounds
             val samples = collectPatchSamples(depth, w, h, x0, y0, x1, y1)
@@ -377,6 +571,7 @@ class PortraitDepthEngine(context: Context? = null) {
     }
 
     fun close() {
+        synchronized(cacheLock) { inferenceCache.clear() }
         runCatching { segmenter.close() }
         monocularEstimator?.close()
     }

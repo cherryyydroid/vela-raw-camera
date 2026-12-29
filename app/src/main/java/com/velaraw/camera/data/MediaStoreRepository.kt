@@ -20,8 +20,19 @@ import java.util.Locale
 /**
  * Handles scoped MediaStore writes directly into DCIM/VelaRaw/ so Adobe Lightroom Mobile
  * and Lumen Gallery discover every .dng and neutral companion file immediately.
+ *
+ * Reliability guarantees:
+ * - Writes into `IS_PENDING = 1` staging entries.
+ * - Verifies byte size > 0 AND image header decodability (for JPEG/PNG) before setting `IS_PENDING = 0`.
+ * - Cleans up failed writes immediately and sweeps orphaned stale pending entries on startup.
+ * - Surfaces explicit storage/IO error messages via [SaveResult].
  */
 class MediaStoreRepository(private val context: Context) {
+
+    data class SaveResult(
+        val uri: Uri?,
+        val error: String? = null
+    )
 
     private val relativePath = "${Environment.DIRECTORY_DCIM}/VelaRaw"
     private val fileStampFormat = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US)
@@ -33,11 +44,17 @@ class MediaStoreRepository(private val context: Context) {
     suspend fun saveDng(
         baseName: String,
         writer: (OutputStream) -> Unit
-    ): Uri? = withContext(Dispatchers.IO) {
+    ): Uri? = saveDngWithResult(baseName, writer).uri
+
+    suspend fun saveDngWithResult(
+        baseName: String,
+        writer: (OutputStream) -> Unit
+    ): SaveResult = withContext(Dispatchers.IO) {
         val displayName = "$baseName.dng"
-        insertAndWrite(
+        insertAndWriteVerified(
             displayName = displayName,
             mimeType = "image/x-adobe-dng",
+            verifyImageBounds = false,
             writer = writer
         )
     }
@@ -51,7 +68,28 @@ class MediaStoreRepository(private val context: Context) {
         aperture: Float,
         focalEquivMm: Int,
         orientationDegrees: Int = 0
-    ): Uri? = withContext(Dispatchers.IO) {
+    ): Uri? = saveNeutralBitmapWithResult(
+        baseName = baseName,
+        bitmap = bitmap,
+        format = format,
+        iso = iso,
+        exposureTimeNs = exposureTimeNs,
+        aperture = aperture,
+        focalEquivMm = focalEquivMm,
+        orientationDegrees = orientationDegrees
+    ).uri
+
+    suspend fun saveNeutralBitmapWithResult(
+        baseName: String,
+        bitmap: Bitmap,
+        format: CompanionFormat,
+        iso: Int?,
+        exposureTimeNs: Long?,
+        aperture: Float,
+        focalEquivMm: Int,
+        orientationDegrees: Int = 0,
+        jpegQuality: Int = 100
+    ): SaveResult = withContext(Dispatchers.IO) {
         val displayName = "$baseName.${format.extension}"
         val srgbBitmap = if (bitmap.colorSpace != ColorSpace.get(ColorSpace.Named.SRGB)) {
             bitmap.copy(Bitmap.Config.ARGB_8888, false)
@@ -59,27 +97,28 @@ class MediaStoreRepository(private val context: Context) {
             bitmap
         }
 
-        val uri = insertAndWrite(
+        val res = insertAndWriteVerified(
             displayName = displayName,
-            mimeType = format.mimeType
+            mimeType = format.mimeType,
+            verifyImageBounds = true
         ) { out ->
             val compressFormat = when (format) {
                 CompanionFormat.JPEG_100 -> Bitmap.CompressFormat.JPEG
                 CompanionFormat.LOSSLESS_PNG -> Bitmap.CompressFormat.PNG
             }
-            val quality = if (format == CompanionFormat.JPEG_100) 100 else 100
+            val quality = if (format == CompanionFormat.JPEG_100) jpegQuality.coerceIn(70, 100) else 100
             if (!srgbBitmap.compress(compressFormat, quality, out)) {
                 throw IllegalStateException("Failed to compress companion image")
             }
         }
 
-        if (srgbBitmap !== bitmap) {
+        if (srgbBitmap !== bitmap && !srgbBitmap.isRecycled) {
             srgbBitmap.recycle()
         }
 
-        if (uri != null && format == CompanionFormat.JPEG_100) {
+        if (res.uri != null && format == CompanionFormat.JPEG_100) {
             writeExifMetadata(
-                uri = uri,
+                uri = res.uri,
                 iso = iso,
                 exposureTimeNs = exposureTimeNs,
                 aperture = aperture,
@@ -88,8 +127,27 @@ class MediaStoreRepository(private val context: Context) {
             )
         }
 
-        uri
+        res
     }
+
+    suspend fun saveFastPreviewJpeg(
+        baseName: String,
+        bitmap: Bitmap,
+        iso: Int?,
+        exposureTimeNs: Long?,
+        aperture: Float,
+        focalEquivMm: Int
+    ): SaveResult = saveNeutralBitmapWithResult(
+        baseName = "${baseName}_PREVIEW",
+        bitmap = bitmap,
+        format = CompanionFormat.JPEG_100,
+        iso = iso,
+        exposureTimeNs = exposureTimeNs,
+        aperture = aperture,
+        focalEquivMm = focalEquivMm,
+        orientationDegrees = 0,
+        jpegQuality = 90
+    )
 
     suspend fun saveRawJpegBytes(
         baseName: String,
@@ -100,15 +158,16 @@ class MediaStoreRepository(private val context: Context) {
         focalEquivMm: Int,
         orientationDegrees: Int = 0
     ): Uri? = withContext(Dispatchers.IO) {
-        val uri = insertAndWrite(
+        val res = insertAndWriteVerified(
             displayName = "$baseName.jpg",
-            mimeType = "image/jpeg"
+            mimeType = "image/jpeg",
+            verifyImageBounds = true
         ) { out ->
             out.write(bytes)
         }
-        if (uri != null) {
+        if (res.uri != null) {
             writeExifMetadata(
-                uri = uri,
+                uri = res.uri,
                 iso = iso,
                 exposureTimeNs = exposureTimeNs,
                 aperture = aperture,
@@ -116,22 +175,64 @@ class MediaStoreRepository(private val context: Context) {
                 orientationDegrees = orientationDegrees
             )
         }
-        uri
+        res.uri
     }
 
     suspend fun saveDepthMapPng(
         baseName: String,
         depthBitmap: Bitmap
     ): Uri? = withContext(Dispatchers.IO) {
-        insertAndWrite(
+        insertAndWriteVerified(
             displayName = "${baseName}_DEPTH.png",
-            mimeType = "image/png"
+            mimeType = "image/png",
+            verifyImageBounds = true
         ) { out ->
             if (!depthBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
                 throw IllegalStateException("Failed to compress depth map PNG")
             }
-        }
+        }.uri
     }
+
+    suspend fun deleteUri(uri: Uri?): Boolean = withContext(Dispatchers.IO) {
+        if (uri == null) return@withContext false
+        runCatching { context.contentResolver.delete(uri, null, null) > 0 }.getOrDefault(false)
+    }
+
+    /**
+     * Sweeps orphaned `IS_PENDING = 1` entries in `DCIM/VelaRaw` older than 5 minutes so failed
+     * or killed processes never leave permanently pending ghosts in MediaStore.
+     */
+    suspend fun cleanupStalePendingEntries(activeDisplayNames: Set<String> = emptySet()) =
+        withContext(Dispatchers.IO) {
+            val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val projection = arrayOf(
+                MediaStore.Images.Media._ID,
+                MediaStore.Images.Media.DISPLAY_NAME,
+                MediaStore.Images.Media.DATE_ADDED
+            )
+            val selection = "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? AND ${MediaStore.Images.Media.IS_PENDING} = 1"
+            val args = arrayOf("$relativePath%")
+            val cutoffSec = (System.currentTimeMillis() / 1000L) - 300L
+
+            val toDelete = mutableListOf<Uri>()
+            runCatching {
+                context.contentResolver.query(collection, projection, selection, args, null)?.use { cursor ->
+                    val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                    val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
+                    val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
+                    while (cursor.moveToNext()) {
+                        val name = cursor.getString(nameCol) ?: continue
+                        val dateSec = cursor.getLong(dateCol)
+                        if (dateSec < cutoffSec && !activeDisplayNames.contains(name)) {
+                            toDelete.add(ContentUris.withAppendedId(collection, cursor.getLong(idCol)))
+                        }
+                    }
+                }
+            }
+            for (uri in toDelete) {
+                runCatching { context.contentResolver.delete(uri, null, null) }
+            }
+        }
 
     suspend fun loadLatestPhoto(): CapturedPhoto? = withContext(Dispatchers.IO) {
         val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
@@ -144,7 +245,7 @@ class MediaStoreRepository(private val context: Context) {
             MediaStore.Images.Media.DATE_ADDED,
             MediaStore.Images.Media.RELATIVE_PATH
         )
-        val selection = "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?"
+        val selection = "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? AND ${MediaStore.Images.Media.IS_PENDING} = 0"
         val selectionArgs = arrayOf("$relativePath%")
         val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC, ${MediaStore.Images.Media._ID} DESC"
 
@@ -160,7 +261,7 @@ class MediaStoreRepository(private val context: Context) {
                     val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
 
                     var count = 0
-                    while (cursor.moveToNext() && count < 20) {
+                    while (cursor.moveToNext() && count < 24) {
                         val id = cursor.getLong(idCol)
                         val name = cursor.getString(nameCol) ?: continue
                         val mime = cursor.getString(mimeCol) ?: ""
@@ -176,12 +277,15 @@ class MediaStoreRepository(private val context: Context) {
 
         if (entries.isEmpty()) return@withContext null
 
-        // Prefer a viewable neutral/portrait render as primary preview, paired with matching DNG.
+        // Prefer a viewable completed neutral/portrait render as primary preview, paired with matching DNG.
         val primary = entries.firstOrNull {
             !it.displayName.endsWith("_DEPTH.png", ignoreCase = true) &&
                 !it.displayName.endsWith("_FLAT.jpg", ignoreCase = true) &&
                 !it.displayName.endsWith("_FLAT.png", ignoreCase = true) &&
+                !it.displayName.endsWith("_PREVIEW.jpg", ignoreCase = true) &&
                 !it.mimeType.equals("image/x-adobe-dng", ignoreCase = true)
+        } ?: entries.firstOrNull {
+            !it.mimeType.equals("image/x-adobe-dng", ignoreCase = true)
         } ?: entries.first()
 
         val basePrefix = stripSuffix(primary.displayName)
@@ -210,7 +314,12 @@ class MediaStoreRepository(private val context: Context) {
             height = primary.height,
             dateTakenMs = primary.dateMs,
             isPortrait = primary.displayName.contains("PORTRAIT", ignoreCase = true),
-            isMaxRes = primary.width * primary.height >= 40_000_000
+            isMaxRes = primary.width.toLong() * primary.height.toLong() >= 40_000_000L,
+            jobState = if (primary.displayName.endsWith("_PREVIEW.jpg", ignoreCase = true)) {
+                CaptureJobState.PREVIEW_READY
+            } else {
+                CaptureJobState.COMPLETED
+            }
         )
     }
 
@@ -248,12 +357,19 @@ class MediaStoreRepository(private val context: Context) {
         }.getOrNull()
     }
 
-    private fun insertAndWrite(
+    private fun insertAndWriteVerified(
         displayName: String,
         mimeType: String,
+        verifyImageBounds: Boolean,
         writer: (OutputStream) -> Unit
-    ): Uri? {
+    ): SaveResult {
         val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        // Avoid duplicates if retrying a previously failed/saved displayName.
+        runCatching {
+            val dupSel = "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? AND ${MediaStore.Images.Media.DISPLAY_NAME} = ?"
+            context.contentResolver.delete(collection, dupSel, arrayOf("$relativePath%", displayName))
+        }
+
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
             put(MediaStore.Images.Media.MIME_TYPE, mimeType)
@@ -262,21 +378,50 @@ class MediaStoreRepository(private val context: Context) {
             put(MediaStore.Images.Media.DATE_TAKEN, System.currentTimeMillis())
         }
 
-        val uri = context.contentResolver.insert(collection, values) ?: return null
+        val uri = runCatching { context.contentResolver.insert(collection, values) }.getOrNull()
+            ?: return SaveResult(null, "MediaStore insert failed (check storage space)")
+
         return try {
             context.contentResolver.openOutputStream(uri)?.use { stream ->
                 writer(stream)
                 stream.flush()
             } ?: throw IllegalStateException("Unable to open MediaStore output stream")
 
+            // Verify written file is non-empty before finalizing.
+            val fileSize = context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0L
+            if (fileSize <= 0L) {
+                throw IllegalStateException("Saved file is empty (0 bytes)")
+            }
+
+            // Verify image header is decodable for JPEG/PNG files before exposing in gallery.
+            if (verifyImageBounds) {
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                context.contentResolver.openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it, null, opts)
+                }
+                if (opts.outWidth <= 0 || opts.outHeight <= 0) {
+                    throw IllegalStateException("Saved image failed decode verification")
+                }
+            }
+
             val publishValues = ContentValues().apply {
                 put(MediaStore.Images.Media.IS_PENDING, 0)
             }
-            context.contentResolver.update(uri, publishValues, null, null)
-            uri
+            val updated = context.contentResolver.update(uri, publishValues, null, null)
+            if (updated <= 0) {
+                throw IllegalStateException("Unable to publish MediaStore entry")
+            }
+            SaveResult(uri, null)
         } catch (t: Throwable) {
             runCatching { context.contentResolver.delete(uri, null, null) }
-            null
+            val msg = if (t.message?.contains("ENOSPC", ignoreCase = true) == true ||
+                t.message?.contains("No space", ignoreCase = true) == true
+            ) {
+                "Storage full — free space and retry"
+            } else {
+                t.message ?: t.javaClass.simpleName
+            }
+            SaveResult(null, msg)
         }
     }
 
@@ -292,7 +437,7 @@ class MediaStoreRepository(private val context: Context) {
             context.contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
                 val exif = ExifInterface(pfd.fileDescriptor)
                 exif.setAttribute(ExifInterface.TAG_MAKE, "Vela Raw")
-                exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Vela Raw Cinema-Flat Engine")
+                exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Vela Raw Computational Engine")
                 exif.setAttribute(ExifInterface.TAG_F_NUMBER, String.format(Locale.US, "%.1f", aperture))
                 exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, focalEquivMm.toString())
                 exif.setAttribute(ExifInterface.TAG_COLOR_SPACE, ExifInterface.COLOR_SPACE_S_RGB.toString())
@@ -322,6 +467,7 @@ class MediaStoreRepository(private val context: Context) {
             .removeSuffix("_FLAT")
             .removeSuffix("_DEPTH")
             .removeSuffix("_NEUTRAL")
+            .removeSuffix("_PREVIEW")
     }
 
     private data class MediaRow(

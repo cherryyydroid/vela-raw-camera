@@ -115,6 +115,94 @@ object ExposureEngine {
     }
 
     /**
+     * Motion-aware intelligent exposure for 3x Portrait (78mm equiv):
+     * - Protects significant highlights (> 1.5%) without darkening the whole photo for tiny speculars.
+     * - Maintains subject midtone exposure & usable shadows.
+     * - Avoids forcing 1/15s handheld shutter speeds on 78mm portraits (prefers 1/80s–1/60s when
+     *   light allows, relaxing gently to 1/30s only if ISO would exceed 1200).
+     */
+    fun computeMotionAwarePortraitExposure(
+        meteredIso: Int,
+        meteredExposureNs: Long,
+        userEvBiasStops: Float,
+        sceneStats: com.velaraw.camera.data.SceneLuminanceStats,
+        manual: ManualControlsState,
+        profile: CameraProfile
+    ): ExposureDecision {
+        val isoRange = profile.diagnostics.isoRange
+        val minExp = profile.diagnostics.minExposureNs
+        val maxExp = profile.diagnostics.maxExposureNs.coerceAtMost(1_000_000_000L)
+
+        // Respect explicit manual overrides immediately.
+        if (manual.manualIso != null || manual.manualShutterNs != null) {
+            return computeOptimalExposure(
+                meteredIso = meteredIso,
+                meteredExposureNs = meteredExposureNs,
+                evBiasStops = userEvBiasStops,
+                shutterFloor = ShutterFloor.FLOOR_1_30,
+                manual = manual,
+                profile = profile
+            )
+        }
+
+        val smartHighlightEv = computeSmartHighlightBiasEv(sceneStats)
+        val totalEv = userEvBiasStops + smartHighlightEv
+        val evMul = 2.0.pow(totalEv.toDouble())
+        val baseTotal = meteredIso.coerceAtLeast(1).toDouble() *
+            meteredExposureNs.coerceAtLeast(minExp).toDouble() * evMul
+
+        val baseIso = isoRange.first.coerceAtLeast(100)
+        val preferredFloorNs = (1_000_000_000L / 60L).coerceIn(minExp, maxExp) // ~1/60s for 78mm stability
+        val dimFloorNs = (1_000_000_000L / 30L).coerceIn(minExp, maxExp)       // relax only in dim scenes
+        val isoComfortCap = 1200.coerceIn(isoRange.first, isoRange.last)
+
+        val shutterAtBaseIso = (baseTotal / baseIso.toDouble()).toLong()
+        return when {
+            shutterAtBaseIso <= preferredFloorNs -> {
+                ExposureDecision(
+                    iso = baseIso,
+                    exposureTimeNs = shutterAtBaseIso.coerceIn(minExp, preferredFloorNs),
+                    isAutoCalculated = true
+                )
+            }
+            else -> {
+                val isoAt60 = (baseTotal / preferredFloorNs.toDouble()).toInt()
+                if (isoAt60 <= isoComfortCap) {
+                    ExposureDecision(
+                        iso = isoAt60.coerceIn(isoRange.first, isoRange.last),
+                        exposureTimeNs = preferredFloorNs,
+                        isAutoCalculated = true
+                    )
+                } else {
+                    val isoAt30 = (baseTotal / dimFloorNs.toDouble()).toInt()
+                    ExposureDecision(
+                        iso = isoAt30.coerceIn(isoRange.first, isoRange.last),
+                        exposureTimeNs = dimFloorNs,
+                        isAutoCalculated = true
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Computes gentle downward EV bias when meaningful highlights clip, ignoring insignificant
+     * specular pinpoints and guarding subject midtones so portraits never look dim.
+     */
+    fun computeSmartHighlightBiasEv(stats: com.velaraw.camera.data.SceneLuminanceStats): Float {
+        // Ignore tiny specular pinpoints (sun glints on metal/water) when overall clipping is negligible.
+        val significantClip = (stats.clippingFraction - stats.specularFraction * 0.5f).coerceAtLeast(0f)
+        if (significantClip <= 0.015f) {
+            // Very dim midtones with zero clipping -> tiny lift only if shadows aren't blown.
+            return if (stats.p50 < 0.28f && stats.p99 < 0.85f) 0.20f else 0f
+        }
+        val excess = ((significantClip - 0.015f) / 0.065f).coerceIn(0f, 1f)
+        val rawBias = -(0.18f + excess * 0.49f).coerceAtMost(0.67f)
+        // Guard against crushing midtones / making subjects look dim in strong backlight.
+        return if (stats.p50 < 0.30f) rawBias.coerceAtLeast(-0.33f) else rawBias
+    }
+
+    /**
      * Applies flat, uncolored, cinema-neutral Camera2 ISP flags for companion renders and preview.
      * Preserves natural shadow roll-off and avoids sharpening halos, heavy NR, and vivid filters.
      */
