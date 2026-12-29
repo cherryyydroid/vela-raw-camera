@@ -3,10 +3,11 @@ package com.velaraw.camera.portrait
 import android.graphics.Bitmap
 
 /**
- * Fast He et al. (2010) Guided Image Filter for edge-aware alpha matting refinement.
+ * Fast 3-Channel RGB Guided Image Filter (He et al. 2010 + He & Sun 2015 Fast Subsampled variant).
  *
- * Uses the sharp input photo's luminance as the guidance image so soft ML Kit / depth masks
- * snap accurately onto stray hair strands, glasses frames, ears, and fine garment contours.
+ * Uses the full local 3×3 color covariance matrix of the sharp RGB guide photo (with automatic 2×
+ * fast coefficient estimation when working edge >= 640px) so curly/stray hair, glasses frames,
+ * and shoulders snap cleanly against identically-bright sky, walls, or foliage with zero halos.
  */
 object GuidedFilterRefiner {
 
@@ -18,55 +19,189 @@ object GuidedFilterRefiner {
         strength: Float
     ): FloatArray {
         val clampedStrength = strength.coerceIn(0f, 1f)
-        if (clampedStrength <= 0.02f || rawMask.size != width * height) {
+        val n = width * height
+        if (clampedStrength <= 0.02f || rawMask.size != n) {
             return rawMask.copyOf()
         }
 
-        val pixels = IntArray(width * height)
-        guideBitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        // Fast Guided Filter: compute linear model (a_r, a_g, a_b, b) at half resolution on large
+        // working buffers (~1280px), then bilinearly upsample coefficients onto the full RGB guide.
+        val subsample = if (maxOf(width, height) >= 640) 2 else 1
+        val sw = (width / subsample).coerceAtLeast(32)
+        val sh = (height / subsample).coerceAtLeast(32)
+        val sn = sw * sh
 
-        val n = width * height
-        val guide = FloatArray(n) { i ->
-            val p = pixels[i]
-            val r = (p shr 16) and 0xFF
-            val g = (p shr 8) and 0xFF
-            val b = p and 0xFF
-            (0.299f * r + 0.587f * g + 0.114f * b) / 255f
-        }
+        val fullPixels = IntArray(n)
+        guideBitmap.getPixels(fullPixels, 0, width, 0, 0, width, height)
 
-        // Radius & regularization tuned for hair/glasses crispness at working portrait resolution.
-        val radius = (minOf(width, height) * (0.012f + clampedStrength * 0.010f)).toInt().coerceIn(3, 14)
-        val eps = 0.0005f + (1f - clampedStrength) * 0.025f
-
-        val meanI = boxFilter(guide, width, height, radius)
-        val meanP = boxFilter(rawMask, width, height, radius)
-
-        val ip = FloatArray(n) { guide[it] * rawMask[it] }
-        val ii = FloatArray(n) { guide[it] * guide[it] }
-
-        val corrIp = boxFilter(ip, width, height, radius)
-        val corrIi = boxFilter(ii, width, height, radius)
-
-        val a = FloatArray(n)
-        val b = FloatArray(n)
+        val fullR = FloatArray(n)
+        val fullG = FloatArray(n)
+        val fullB = FloatArray(n)
+        val inv255 = 1f / 255f
         for (i in 0 until n) {
-            val varI = (corrIi[i] - meanI[i] * meanI[i]).coerceAtLeast(0f)
-            val covIp = corrIp[i] - meanI[i] * meanP[i]
-            val ai = covIp / (varI + eps)
-            a[i] = ai
-            b[i] = meanP[i] - ai * meanI[i]
+            val p = fullPixels[i]
+            fullR[i] = ((p shr 16) and 0xFF) * inv255
+            fullG[i] = ((p shr 8) and 0xFF) * inv255
+            fullB[i] = (p and 0xFF) * inv255
         }
 
-        val meanA = boxFilter(a, width, height, radius)
-        val meanB = boxFilter(b, width, height, radius)
+        val rSub: FloatArray
+        val gSub: FloatArray
+        val bSub: FloatArray
+        val pSub: FloatArray
+
+        if (subsample == 1) {
+            rSub = fullR
+            gSub = fullG
+            bSub = fullB
+            pSub = rawMask
+        } else {
+            rSub = FloatArray(sn)
+            gSub = FloatArray(sn)
+            bSub = FloatArray(sn)
+            pSub = FloatArray(sn)
+            for (sy in 0 until sh) {
+                val fy = (sy * height / sh).coerceIn(0, height - 1)
+                val srcRow = fy * width
+                val dstRow = sy * sw
+                for (sx in 0 until sw) {
+                    val fx = (sx * width / sw).coerceIn(0, width - 1)
+                    val sIdx = srcRow + fx
+                    val dIdx = dstRow + sx
+                    rSub[dIdx] = fullR[sIdx]
+                    gSub[dIdx] = fullG[sIdx]
+                    bSub[dIdx] = fullB[sIdx]
+                    pSub[dIdx] = rawMask[sIdx]
+                }
+            }
+        }
+
+        // Tuned radius & regularization for crisp hair strands without bleeding into sky.
+        val radius = (minOf(sw, sh) * (0.011f + clampedStrength * 0.009f)).toInt().coerceIn(2, 10)
+        val eps = 0.00025f + (1f - clampedStrength) * 0.016f
+
+        val meanR = boxFilter(rSub, sw, sh, radius)
+        val meanG = boxFilter(gSub, sw, sh, radius)
+        val meanB = boxFilter(bSub, sw, sh, radius)
+        val meanP = boxFilter(pSub, sw, sh, radius)
+
+        val meanRp = boxFilter(mul(rSub, pSub), sw, sh, radius)
+        val meanGp = boxFilter(mul(gSub, pSub), sw, sh, radius)
+        val meanBp = boxFilter(mul(bSub, pSub), sw, sh, radius)
+
+        val meanRR = boxFilter(mul(rSub, rSub), sw, sh, radius)
+        val meanRG = boxFilter(mul(rSub, gSub), sw, sh, radius)
+        val meanRB = boxFilter(mul(rSub, bSub), sw, sh, radius)
+        val meanGG = boxFilter(mul(gSub, gSub), sw, sh, radius)
+        val meanGB = boxFilter(mul(gSub, bSub), sw, sh, radius)
+        val meanBB = boxFilter(mul(bSub, bSub), sw, sh, radius)
+
+        val aR = FloatArray(sn)
+        val aG = FloatArray(sn)
+        val aB = FloatArray(sn)
+        val coefB = FloatArray(sn)
+
+        // Analytical 3x3 symmetric positive-definite inverse per pixel: (Σ + eps·I)^(-1) · cov(I, p)
+        for (i in 0 until sn) {
+            val mr = meanR[i]
+            val mg = meanG[i]
+            val mb = meanB[i]
+            val mp = meanP[i]
+
+            val sRR = (meanRR[i] - mr * mr) + eps
+            val sRG = meanRG[i] - mr * mg
+            val sRB = meanRB[i] - mr * mb
+            val sGG = (meanGG[i] - mg * mg) + eps
+            val sGB = meanGB[i] - mg * mb
+            val sBB = (meanBB[i] - mb * mb) + eps
+
+            val cR = meanRp[i] - mr * mp
+            val cG = meanGp[i] - mg * mp
+            val cB = meanBp[i] - mb * mp
+
+            // Cofactors of symmetric 3x3 covariance matrix
+            val cof00 = sGG * sBB - sGB * sGB
+            val cof01 = sRB * sGB - sRG * sBB
+            val cof02 = sRG * sGB - sRB * sGG
+            val cof11 = sRR * sBB - sRB * sRB
+            val cof12 = sRG * sRB - sRR * sGB
+            val cof22 = sRR * sGG - sRG * sRG
+
+            val det = sRR * cof00 + sRG * cof01 + sRB * cof02
+            if (det > 1e-10f) {
+                val invDet = 1f / det
+                val ar = (cof00 * cR + cof01 * cG + cof02 * cB) * invDet
+                val ag = (cof01 * cR + cof11 * cG + cof12 * cB) * invDet
+                val ab = (cof02 * cR + cof12 * cG + cof22 * cB) * invDet
+                aR[i] = ar
+                aG[i] = ag
+                aB[i] = ab
+                coefB[i] = mp - ar * mr - ag * mg - ab * mb
+            } else {
+                aR[i] = 0f
+                aG[i] = 0f
+                aB[i] = 0f
+                coefB[i] = mp
+            }
+        }
+
+        val meanAR = boxFilter(aR, sw, sh, radius)
+        val meanAG = boxFilter(aG, sw, sh, radius)
+        val meanAB = boxFilter(aB, sw, sh, radius)
+        val meanCoefB = boxFilter(coefB, sw, sh, radius)
 
         val out = FloatArray(n)
-        for (i in 0 until n) {
-            val refined = (meanA[i] * guide[i] + meanB[i]).coerceIn(0f, 1f)
-            // Blend smoothly between raw confidence and guided-filter matte by user strength.
-            out[i] = (rawMask[i] * (1f - clampedStrength) + refined * clampedStrength).coerceIn(0f, 1f)
+        if (subsample == 1) {
+            for (i in 0 until n) {
+                val q = (meanAR[i] * fullR[i] + meanAG[i] * fullG[i] + meanAB[i] * fullB[i] + meanCoefB[i])
+                    .coerceIn(0f, 1f)
+                out[i] = (rawMask[i] * (1f - clampedStrength) + q * clampedStrength).coerceIn(0f, 1f)
+            }
+        } else {
+            val xRatio = (sw - 1).toFloat() / (width - 1).coerceAtLeast(1)
+            val yRatio = (sh - 1).toFloat() / (height - 1).coerceAtLeast(1)
+            for (y in 0 until height) {
+                val gy = y * yRatio
+                val y0 = gy.toInt()
+                val y1 = (y0 + 1).coerceAtMost(sh - 1)
+                val fy = gy - y0
+                val rowDst = y * width
+                val s0 = y0 * sw
+                val s1 = y1 * sw
+                for (x in 0 until width) {
+                    val gx = x * xRatio
+                    val x0 = gx.toInt()
+                    val x1 = (x0 + 1).coerceAtMost(sw - 1)
+                    val fx = gx - x0
+                    val i00 = s0 + x0
+                    val i10 = s0 + x1
+                    val i01 = s1 + x0
+                    val i11 = s1 + x1
+
+                    val ar = bilerp(meanAR, i00, i10, i01, i11, fx, fy)
+                    val ag = bilerp(meanAG, i00, i10, i01, i11, fx, fy)
+                    val ab = bilerp(meanAB, i00, i10, i01, i11, fx, fy)
+                    val bb = bilerp(meanCoefB, i00, i10, i01, i11, fx, fy)
+
+                    val idx = rowDst + x
+                    val q = (ar * fullR[idx] + ag * fullG[idx] + ab * fullB[idx] + bb).coerceIn(0f, 1f)
+                    out[idx] = (rawMask[idx] * (1f - clampedStrength) + q * clampedStrength).coerceIn(0f, 1f)
+                }
+            }
         }
         return out
+    }
+
+    private fun mul(a: FloatArray, b: FloatArray): FloatArray {
+        val out = FloatArray(a.size)
+        for (i in a.indices) out[i] = a[i] * b[i]
+        return out
+    }
+
+    private fun bilerp(src: FloatArray, i00: Int, i10: Int, i01: Int, i11: Int, fx: Float, fy: Float): Float {
+        val top = src[i00] + (src[i10] - src[i00]) * fx
+        val bot = src[i01] + (src[i11] - src[i01]) * fx
+        return top + (bot - top) * fy
     }
 
     /**

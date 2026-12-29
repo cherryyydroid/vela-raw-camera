@@ -5,3 +5,7 @@
 
 # Preserve ExifInterface reflection fields
 -keepclassmembers class androidx.exifinterface.media.ExifInterface { *; }
+
+# Keep ONNX Runtime JNI bridge classes for offline Depth Anything V2 model
+-keep class ai.onnxruntime.** { *; }
+-dontwarn ai.onnxruntime.**

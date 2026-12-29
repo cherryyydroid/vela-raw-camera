@@ -116,6 +116,8 @@ class VelaCameraEngine(private val context: Context) {
     private var lastMeteredIso: Int = 100
     private var lastMeteredExposureNs: Long = 1_000_000_000L / 60L
     private var lastAnalysisTimestampMs: Long = 0L
+    private var highlightGuardEv: Float = 0f
+    private var lastAppliedHighlightGuardSteps: Int = 0
 
     private val isCapturing = AtomicBoolean(false)
     private val isOpening = AtomicBoolean(false)
@@ -266,6 +268,11 @@ class VelaCameraEngine(private val context: Context) {
             _overlayBitmap.value = null
         }
 
+        if (!portraitAfter) {
+            highlightGuardEv = 0f
+            lastAppliedHighlightGuardSteps = 0
+        }
+
         val sessionNeedsRebuild = wantMaxResBefore != wantMaxResAfter || portraitBefore != portraitAfter
         if (sessionNeedsRebuild && cameraDevice != null && previewSurfaceTexture != null) {
             createCaptureSession()
@@ -345,7 +352,16 @@ class VelaCameraEngine(private val context: Context) {
         val portraitNative64 = isPortraitSession && CameraCapabilities.isNative64MpClass(activeJpegSize)
 
         try {
-            val evStops = currentManual.evBiasSteps * p.diagnostics.evStepFloat
+            val userEvStops = currentManual.evBiasSteps * p.diagnostics.evStepFloat
+            val autoHighlightAllowed = isPortraitSession &&
+                currentManual.manualIso == null &&
+                currentManual.manualShutterNs == null &&
+                currentManual.evBiasSteps == 0
+            val evStops = if (autoHighlightAllowed) {
+                userEvStops + highlightGuardEv
+            } else {
+                userEvStops
+            }
             val decision = ExposureEngine.computeOptimalExposure(
                 meteredIso = lastMeteredIso,
                 meteredExposureNs = lastMeteredExposureNs,
@@ -408,8 +424,15 @@ class VelaCameraEngine(private val context: Context) {
                             decision.exposureTimeNs.coerceAtLeast(33_333_333L)
                         )
                     } else {
+                        val guardSteps = if (autoHighlightAllowed && p.diagnostics.evStepFloat > 0f) {
+                            kotlin.math.round(highlightGuardEv / p.diagnostics.evStepFloat).toInt()
+                        } else 0
+                        val targetEvSteps = (currentManual.evBiasSteps + guardSteps).coerceIn(
+                            p.diagnostics.evRangeSteps.first,
+                            p.diagnostics.evRangeSteps.last
+                        )
                         set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
-                        set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, currentManual.evBiasSteps)
+                        set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, targetEvSteps)
                     }
 
                     // Flash mode (only when AE auto/flash applies; manual torch handles continuous fill).
@@ -595,10 +618,11 @@ class VelaCameraEngine(private val context: Context) {
                     val now = System.currentTimeMillis()
                     if (now - lastAnalysisTimestampMs >= 55L) {
                         lastAnalysisTimestampMs = now
+                        val needHistogram = showHistogram || currentCaptureMode == CaptureMode.PORTRAIT_3X
                         val frame = PreviewAnalyzer.analyze(
                             image = img,
                             sensorOrientation = p.sensorOrientation,
-                            computeHistogram = showHistogram,
+                            computeHistogram = needHistogram,
                             showZebra = showZebra,
                             showFocusPeaking = showFocusPeaking
                         )
@@ -612,6 +636,7 @@ class VelaCameraEngine(private val context: Context) {
                             if (showZebra || showFocusPeaking) {
                                 _overlayBitmap.value = frame.overlayBitmap
                             }
+                            updateHighlightProtectionGuard(frame.clippingFraction, p)
                         }
                     }
                 } finally {
@@ -758,6 +783,48 @@ class VelaCameraEngine(private val context: Context) {
         }
     }
 
+    /**
+     * Smoothly biases Camera2 AE compensation gently downward (up to -0.5 EV) when >1.5% of the live
+     * luminance histogram approaches clipping in 3x Portrait auto-exposure mode.
+     * Leaves manual overrides, normal 1x Photo mode, and linear .dng RAW untouched.
+     */
+    private fun updateHighlightProtectionGuard(clippingFraction: Float, p: CameraProfile) {
+        val eligible = currentCaptureMode == CaptureMode.PORTRAIT_3X &&
+            currentManual.manualIso == null &&
+            currentManual.manualShutterNs == null &&
+            currentManual.evBiasSteps == 0 &&
+            !isCapturing.get()
+
+        if (!eligible) {
+            if (highlightGuardEv != 0f || lastAppliedHighlightGuardSteps != 0) {
+                highlightGuardEv = 0f
+                lastAppliedHighlightGuardSteps = 0
+            }
+            return
+        }
+
+        val nextEv = when {
+            clippingFraction > 0.015f -> {
+                val excess = ((clippingFraction - 0.015f) / 0.055f).coerceIn(0f, 1f)
+                val target = -(0.17f + excess * 0.33f).coerceAtMost(0.50f)
+                (highlightGuardEv * 0.65f + target * 0.35f).coerceIn(-0.50f, 0f)
+            }
+            clippingFraction < 0.006f && highlightGuardEv < -0.01f -> {
+                (highlightGuardEv + 0.04f).coerceAtMost(0f)
+            }
+            else -> highlightGuardEv
+        }
+        highlightGuardEv = nextEv
+
+        val evStep = p.diagnostics.evStepFloat.takeIf { it > 0f } ?: return
+        val maxNegSteps = -(0.50f / evStep).toInt().coerceAtLeast(1)
+        val targetSteps = kotlin.math.round(nextEv / evStep).toInt().coerceIn(maxNegSteps, 0)
+        if (targetSteps != lastAppliedHighlightGuardSteps) {
+            lastAppliedHighlightGuardSteps = targetSteps
+            updateRepeatingPreview()
+        }
+    }
+
     private fun applyCommonPreviewSettings(builder: CaptureRequest.Builder, p: CameraProfile) {
         ExposureEngine.applyCinemaFlatIsp(builder, p)
         applyZoom(builder, p, currentFocalPreset, maxResActive = false)
@@ -772,10 +839,13 @@ class VelaCameraEngine(private val context: Context) {
             builder.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
             builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
         } else {
+            val guardSteps = if (currentCaptureMode == CaptureMode.PORTRAIT_3X && currentManual.evBiasSteps == 0) {
+                lastAppliedHighlightGuardSteps
+            } else 0
             builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
             builder.set(
                 CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
-                currentManual.evBiasSteps.coerceIn(
+                (currentManual.evBiasSteps + guardSteps).coerceIn(
                     p.diagnostics.evRangeSteps.first,
                     p.diagnostics.evRangeSteps.last
                 )

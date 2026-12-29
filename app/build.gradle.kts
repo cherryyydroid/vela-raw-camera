@@ -61,6 +61,10 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+
+    androidResources {
+        noCompress += listOf("onnx", "tflite")
+    }
 }
 
 dependencies {
@@ -89,6 +93,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.coroutines.play.services)
 
-    // On-device Portrait Subject Segmentation (Play Services bundled/dynamic model, zero manual asset files)
+    // On-device Portrait Subject Segmentation + Offline Monocular Depth (Depth Anything V2 Small Q8)
     implementation(libs.mlkit.subject.segmentation)
+    implementation(libs.onnxruntime.android)
 }

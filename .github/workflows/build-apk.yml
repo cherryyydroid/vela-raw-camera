@@ -36,6 +36,17 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x ./gradlew
 
+      - name: Verify offline monocular depth model asset
+        run: |
+          MODEL="app/src/main/assets/depth_anything_v2_small_q8.onnx"
+          EXPECTED="fcf51f1b230362b28690bb9d1809bf0431f29cad20534e3f589bd7285547f20d"
+          if [ ! -f "$MODEL" ]; then
+            mkdir -p app/src/main/assets
+            curl -fsSL --retry 3 -o "$MODEL" \
+              "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx"
+          fi
+          echo "$EXPECTED  $MODEL" | sha256sum -c -
+
       - name: Build Debug APK
         run: ./gradlew assembleDebug --stacktrace --no-daemon
 

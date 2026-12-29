@@ -49,7 +49,8 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
     private val settingsRepo = app.settingsRepository
     private val mediaRepo = app.mediaStoreRepository
     val cameraEngine = VelaCameraEngine(application)
-    private val depthEngine = PortraitDepthEngine()
+    private val depthEngine = PortraitDepthEngine(application)
+    private var lastTapFocusNorm: Pair<Float, Float>? = null
 
     val settings: StateFlow<VelaSettings> = settingsRepo.settings
     val telemetry: StateFlow<LiveTelemetry> = cameraEngine.telemetry
@@ -238,6 +239,7 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun triggerTapToFocus(normX: Float, normY: Float) {
+        lastTapFocusNorm = normX.coerceIn(0.05f, 0.95f) to normY.coerceIn(0.05f, 0.95f)
         cameraEngine.triggerTapToFocus(normX, normY)
     }
 
@@ -347,11 +349,13 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                     var portrait64Bmp: Bitmap? = null
 
                     try {
-                        // Compute ML Kit continuous depth + guided-filter edge refinement on ~1280px working buffer
+                        // Compute hybrid Depth Anything V2 + RGB-guided ML Kit hair matte + CoC on ~1280px working buffer
                         val depthResult = depthEngine.computeDepthMap(
                             source = srBitmap,
                             edgeRefinementStrength = s.edgeRefinementStrength,
-                            maxWorkEdge = 1280
+                            maxWorkEdge = 1280,
+                            fStop = apertureVal,
+                            tapFocusNorm = lastTapFocusNorm
                         )
 
                         if (s.saveDepthMap) {
@@ -360,7 +364,10 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                             depthBmp.recycle()
                         }
 
-                        // Creamy, stipple-free optical disc bokeh layer (zero skin smoothing, zero color shift)
+                        // Clean neutral black-floor anchor (removes lifted milky haze with identical R/G/B scaling — zero color baking)
+                        val blackFloor = BokehRenderer.estimateNeutralBlackFloor(srBitmap)
+
+                        // Creamy, stipple-free linear-light bilateral optical disc bokeh layer (zero skin smoothing, zero color shift)
                         bokehLayer = BokehRenderer.renderBokehLayerFor64Mp(
                             source = srBitmap,
                             depth = depthResult,
@@ -378,6 +385,7 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                                 targetWidth = targetW,
                                 targetHeight = targetH,
                                 fStop = apertureVal,
+                                neutralBlackFloor = blackFloor,
                                 onFlat64MpReady = { flat64 ->
                                     savedUnblurredUri = mediaRepo.saveNeutralBitmap(
                                         baseName = "${baseName}_FLAT",
