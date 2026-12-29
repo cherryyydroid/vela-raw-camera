@@ -67,7 +67,8 @@ fun SettingsScreen(
     onUpdateSettings: ((VelaSettings) -> VelaSettings) -> Unit,
     onUpdateClearChem: ((ClearChemConfig) -> ClearChemConfig) -> Unit,
     onResetClearChem: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    depthEngineStatus: String = "Neural (Depth Anything V2 Small Q8) · Checking..."
 ) {
     val colors = LocalVelaColors.current
     val typo = LocalVelaType.current
@@ -243,6 +244,7 @@ fun SettingsScreen(
                     DiagnosticLine("ISO Range", "${diagnostics.isoRange.first} – ${diagnostics.isoRange.last}")
                     DiagnosticLine("Optics", "f/${diagnostics.physicalAperture} · ${String.format("%.1f", diagnostics.focalLengthMm)}mm native")
                     DiagnosticLine("Linear Tone Curve", if (diagnostics.supportsManualToneCurve) "Supported" else "Fallback")
+                    DiagnosticLine("Depth Engine", depthEngineStatus)
                 }
             }
 
@@ -659,9 +661,17 @@ private fun DiagnosticLine(label: String, value: String) {
     val typo = LocalVelaType.current
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Top
     ) {
         BasicText(text = label, style = typo.itemSubtitle.copy(color = colors.secondaryText))
-        BasicText(text = value, style = typo.microTelemetry.copy(color = colors.primaryText))
+        BasicText(
+            text = value,
+            style = typo.microTelemetry.copy(
+                color = colors.primaryText,
+                textAlign = androidx.compose.ui.text.style.TextAlign.End
+            ),
+            modifier = Modifier.weight(1f).padding(start = 12.dp)
+        )
     }
 }

@@ -175,7 +175,12 @@ object PortraitSuperResEngine {
             srH = ((srW * 3f) / 4f).roundToInt().coerceAtLeast(192)
         }
 
-        val activeFrames = jpegFrames.take(4)
+        val rawFrames = jpegFrames.take(4)
+        val activeFrames = if (rawFrames.size > 1) {
+            selectSharpestFirst(rawFrames, geom)
+        } else {
+            rawFrames
+        }
         val shifts = if (activeFrames.size > 1) {
             estimateSubPixelShifts(activeFrames, geom)
         } else {
@@ -204,9 +209,11 @@ object PortraitSuperResEngine {
         }
 
         val decodedPatches = ArrayList<IntArray>(activeFrames.size)
+        val decodedShifts = ArrayList<SubPixelShift>(activeFrames.size)
         var actualPatchW = 0
         var actualPatchH = 0
-        for (bytes in activeFrames) {
+        for (i in activeFrames.indices) {
+            val bytes = activeFrames[i]
             val decoder = runCatching {
                 BitmapRegionDecoder.newInstance(bytes, 0, bytes.size, false)
             }.getOrNull()
@@ -227,19 +234,20 @@ object PortraitSuperResEngine {
                     val px = IntArray(actualPatchW * actualPatchH)
                     bmp.getPixels(px, 0, actualPatchW, 0, 0, actualPatchW, actualPatchH)
                     decodedPatches.add(px)
+                    decodedShifts.add(shifts[i])
                 }
                 bmp.recycle()
             }
         }
 
         if (decodedPatches.isEmpty()) {
-            // Emergency fallback: decode reference frame downsampled cleanly.
+            // Emergency fallback: decode sharpest reference frame downsampled cleanly.
             val fallbackOpts = BitmapFactory.Options().apply {
                 inPreferredConfig = Bitmap.Config.ARGB_8888
                 inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
                 inSampleSize = computePatchSampleSize(geom.rawWidth, geom.rawHeight, 2400)
             }
-            val rawBmp = BitmapFactory.decodeByteArray(refBytes, 0, refBytes.size, fallbackOpts)
+            val rawBmp = BitmapFactory.decodeByteArray(activeFrames.first(), 0, activeFrames.first().size, fallbackOpts)
                 ?: throw IllegalStateException("Unable to decode portrait JPEG frame")
             val rotated = if (geom.rotationDegrees != 0) {
                 val m = android.graphics.Matrix().apply { postRotate(geom.rotationDegrees.toFloat()) }
@@ -256,15 +264,49 @@ object PortraitSuperResEngine {
 
         val scaleXToPatch = actualPatchW.toFloat() / patchW.toFloat()
         val scaleYToPatch = actualPatchH.toFloat() / patchH.toFloat()
+        val refPatch = decodedPatches[0]
+
+        // Strict block/tile motion rejection + whole-frame fallback to eliminate double-edge ghosting.
+        val tileSize = 32
+        val tilesX = (actualPatchW + tileSize - 1) / tileSize
+        val tilesY = (actualPatchH + tileSize - 1) / tileSize
+        val acceptedFrameIndices = ArrayList<Int>(decodedPatches.size)
+        val tileRejectMasks = HashMap<Int, BooleanArray>()
+
+        for (k in 1 until decodedPatches.size) {
+            val sh = decodedShifts[k]
+            val shiftMag = sqrt(sh.dx * sh.dx + sh.dy * sh.dy)
+            if (shiftMag > 22f) {
+                // Excessive handheld shake or fast subject motion: reject entire frame.
+                continue
+            }
+            val dxPatch = (sh.dx * scaleXToPatch).roundToInt()
+            val dyPatch = (sh.dy * scaleYToPatch).roundToInt()
+            val rejectMask = evaluateTileMotionMask(
+                ref = refPatch,
+                target = decodedPatches[k],
+                w = actualPatchW,
+                h = actualPatchH,
+                dx = dxPatch,
+                dy = dyPatch,
+                tileSize = tileSize,
+                tilesX = tilesX,
+                tilesY = tilesY
+            )
+            if (rejectMask != null) {
+                acceptedFrameIndices.add(k)
+                tileRejectMasks[k] = rejectMask
+            }
+        }
+
+        val framesMergedCount = 1 + acceptedFrameIndices.size
         val outPixels = IntArray(srW * srH)
 
-        // Fuse frames in parallel horizontal strips across Kryo cores.
+        // Fuse sharpest reference + strictly vetted static tiles across Kryo cores.
         val stripCount = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
         val rowsPerStrip = (srH + stripCount - 1) / stripCount
-        val validShifts = shifts.take(decodedPatches.size)
-        val refPatch = decodedPatches[0]
-        val ghostFull = 22
-        val ghostSoft = 46
+        val ghostFull = 11
+        val ghostSoft = 22
 
         coroutineScope {
             (0 until stripCount).map { sIdx ->
@@ -314,14 +356,25 @@ object PortraitSuperResEngine {
                             val g0 = (refRgb shr 8) and 0xFF
                             val b0 = refRgb and 0xFF
 
-                            var accR = r0 * 2.0f
-                            var accG = g0 * 2.0f
-                            var accB = b0 * 2.0f
-                            var wSum = 2.0f
+                            if (acceptedFrameIndices.isEmpty()) {
+                                outPixels[outRow + ox] = refRgb
+                                continue
+                            }
 
-                            // Accumulate aligned sub-pixel burst frames with drizzle proximity weighting.
-                            for (k in 1 until decodedPatches.size) {
-                                val sh = validShifts[k]
+                            var accR = r0 * 2.2f
+                            var accG = g0 * 2.2f
+                            var accB = b0 * 2.2f
+                            var wSum = 2.2f
+
+                            val tileX = (refPx.toInt() / tileSize).coerceIn(0, tilesX - 1)
+                            val tileY = (refPy.toInt() / tileSize).coerceIn(0, tilesY - 1)
+                            val tileIdx = tileY * tilesX + tileX
+
+                            for (k in acceptedFrameIndices) {
+                                val rejectMask = tileRejectMasks[k]
+                                if (rejectMask != null && rejectMask[tileIdx]) continue
+
+                                val sh = decodedShifts[k]
                                 val kPx = (baseRawX + sh.dx - cropRect.left) * scaleXToPatch
                                 val kPy = (baseRawY + sh.dy - cropRect.top) * scaleYToPatch
 
@@ -333,15 +386,13 @@ object PortraitSuperResEngine {
                                 val lumaDiff = (abs(rk - r0) + abs(gk - g0) * 2 + abs(bk - b0)) shr 2
                                 if (lumaDiff > ghostSoft) continue
 
-                                // Sub-pixel drizzle kernel: burst samples landing closer to native grid centers
-                                // carry sharper information with minimal interpolation softening.
                                 val fx = kPx - kPx.roundToInt()
                                 val fy = kPy - kPy.roundToInt()
                                 val drizzleW = exp(-3.0f * (fx * fx + fy * fy))
                                 val motionW = if (lumaDiff <= ghostFull) 1.0f else {
                                     1.0f - (lumaDiff - ghostFull).toFloat() / (ghostSoft - ghostFull).toFloat()
                                 }
-                                val w = (0.65f + 1.35f * drizzleW) * motionW
+                                val w = (0.55f + 1.25f * drizzleW) * motionW
 
                                 accR += rk * w
                                 accG += gk * w
@@ -374,9 +425,165 @@ object PortraitSuperResEngine {
         SuperResResult(
             srRoiBitmap = srBitmap,
             geometry = geom,
-            framesMerged = activeFrames.size,
+            framesMerged = framesMergedCount,
             usedNative64Mp = isNative64
         )
+    }
+
+    /**
+     * Scores center-ROI gradient sharpness on lightweight ~384px proxy thumbnails and moves the
+     * sharpest frame into slot 0 so single-frame fallback or anchor weighting always uses the crispiest shot.
+     */
+    private fun selectSharpestFirst(frames: List<ByteArray>, geom: PortraitGeometry): List<ByteArray> {
+        val sample = computePatchSampleSize(geom.rawWidth, geom.rawHeight, maxPatchEdge = 384)
+        val opts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inSampleSize = sample
+        }
+        var bestIdx = 0
+        var bestScore = -1.0
+        for (i in frames.indices) {
+            val bmp = BitmapFactory.decodeByteArray(frames[i], 0, frames[i].size, opts) ?: continue
+            val w = bmp.width
+            val h = bmp.height
+            val luma = bitmapToLuma(bmp)
+            bmp.recycle()
+            val x0 = (w * 0.25f).toInt().coerceAtLeast(1)
+            val x1 = (w * 0.75f).toInt().coerceAtMost(w - 2)
+            val y0 = (h * 0.25f).toInt().coerceAtLeast(1)
+            val y1 = (h * 0.75f).toInt().coerceAtMost(h - 2)
+            var score = 0.0
+            var y = y0
+            while (y <= y1) {
+                val row = y * w
+                var x = x0
+                while (x <= x1) {
+                    val gx = abs(luma[row + x + 1] - luma[row + x - 1])
+                    val gy = abs(luma[row + w + x] - luma[row - w + x])
+                    score += (gx + gy)
+                    x += 2
+                }
+                y += 2
+            }
+            if (score > bestScore) {
+                bestScore = score
+                bestIdx = i
+            }
+        }
+        if (bestIdx == 0) return frames
+        val reordered = ArrayList<ByteArray>(frames.size)
+        reordered.add(frames[bestIdx])
+        for (i in frames.indices) {
+            if (i != bestIdx) reordered.add(frames[i])
+        }
+        return reordered
+    }
+
+    /**
+     * Evaluates per-tile (32×32) aligned luminance differences between reference and candidate
+     * burst frame, dilates rejected tiles by 3×3 so moving edges never bleed across block borders,
+     * and returns null to reject the entire frame if too much of the frame or center ROI moved.
+     */
+    private fun evaluateTileMotionMask(
+        ref: IntArray,
+        target: IntArray,
+        w: Int,
+        h: Int,
+        dx: Int,
+        dy: Int,
+        tileSize: Int,
+        tilesX: Int,
+        tilesY: Int
+    ): BooleanArray? {
+        val rawReject = BooleanArray(tilesX * tilesY)
+        var rejectedCount = 0
+        var centerTotal = 0
+        var centerRejected = 0
+
+        val cx0 = tilesX / 4
+        val cx1 = (tilesX * 3) / 4
+        val cy0 = tilesY / 4
+        val cy1 = (tilesY * 3) / 4
+
+        for (ty in 0 until tilesY) {
+            val py0 = ty * tileSize
+            val py1 = minOf(py0 + tileSize, h)
+            for (tx in 0 until tilesX) {
+                val px0 = tx * tileSize
+                val px1 = minOf(px0 + tileSize, w)
+
+                var diffSum = 0L
+                var highErr = 0
+                var count = 0
+
+                var y = py0
+                while (y < py1) {
+                    val ry = y * w
+                    val tyCoord = (y + dy)
+                    if (tyCoord in 0 until h) {
+                        val tRow = tyCoord * w
+                        var x = px0
+                        while (x < px1) {
+                            val txCoord = x + dx
+                            if (txCoord in 0 until w) {
+                                val p0 = ref[ry + x]
+                                val p1 = target[tRow + txCoord]
+                                val l0 = (((p0 shr 16) and 0xFF) * 77 + ((p0 shr 8) and 0xFF) * 150 + (p0 and 0xFF) * 29) shr 8
+                                val l1 = (((p1 shr 16) and 0xFF) * 77 + ((p1 shr 8) and 0xFF) * 150 + (p1 and 0xFF) * 29) shr 8
+                                val d = abs(l0 - l1)
+                                diffSum += d
+                                if (d > 18) highErr++
+                                count++
+                            }
+                            x += 2
+                        }
+                    }
+                    y += 2
+                }
+
+                val meanDiff = if (count > 0) diffSum.toFloat() / count else 0f
+                val highFrac = if (count > 0) highErr.toFloat() / count else 0f
+                val moving = meanDiff > 9.0f || highFrac > 0.12f
+                rawReject[ty * tilesX + tx] = moving
+                if (moving) rejectedCount++
+
+                if (tx in cx0..cx1 && ty in cy0..cy1) {
+                    centerTotal++
+                    if (moving) centerRejected++
+                }
+            }
+        }
+
+        val totalTiles = (tilesX * tilesY).coerceAtLeast(1)
+        val totalRejectFrac = rejectedCount.toFloat() / totalTiles
+        val centerRejectFrac = if (centerTotal > 0) centerRejected.toFloat() / centerTotal else 0f
+
+        if (totalRejectFrac > 0.35f || centerRejectFrac > 0.45f) {
+            return null
+        }
+
+        // 3×3 dilation around moving tiles so blurred motion borders never cause faint double-edges.
+        val dilated = BooleanArray(totalTiles)
+        for (ty in 0 until tilesY) {
+            for (tx in 0 until tilesX) {
+                var hit = false
+                for (oy in -1..1) {
+                    val ny = ty + oy
+                    if (ny !in 0 until tilesY) continue
+                    for (ox in -1..1) {
+                        val nx = tx + ox
+                        if (nx !in 0 until tilesX) continue
+                        if (rawReject[ny * tilesX + nx]) {
+                            hit = true
+                            break
+                        }
+                    }
+                    if (hit) break
+                }
+                dilated[ty * tilesX + tx] = hit
+            }
+        }
+        return dilated
     }
 
     /**

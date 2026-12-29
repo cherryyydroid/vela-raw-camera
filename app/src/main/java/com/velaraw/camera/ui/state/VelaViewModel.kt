@@ -100,8 +100,19 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
     private val _atmospherePalette = MutableStateFlow(AtmosphericPalette())
     val atmospherePalette: StateFlow<AtmosphericPalette> = _atmospherePalette.asStateFlow()
 
+    private val _depthEngineTelemetry = MutableStateFlow("Neural (Depth Anything V2 Small Q8) · Checking...")
+    val depthEngineTelemetry: StateFlow<String> = _depthEngineTelemetry.asStateFlow()
+
     init {
         refreshLatestPhoto()
+        viewModelScope.launch {
+            depthEngine.modelStatus?.collect { status ->
+                _depthEngineTelemetry.value = status.formatTelemetry()
+            }
+        }
+        viewModelScope.launch {
+            depthEngine.warmupDepthModel()
+        }
         viewModelScope.launch {
             settings.collect { s ->
                 pushCameraConfig(s)

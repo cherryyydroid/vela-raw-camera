@@ -128,15 +128,19 @@ class MainActivity : ComponentActivity() {
                                     CameraScreen(viewModel = viewModel)
                                 }
                             }
-                            AppScreen.SETTINGS -> SettingsScreen(
-                                settings = settings,
-                                diagnostics = diagnostics,
-                                atmosphereBitmap = atmosphereBitmap,
-                                onBack = { viewModel.navigateTo(AppScreen.CAMERA) },
-                                onUpdateSettings = { viewModel.updateSettings(it) },
-                                onUpdateClearChem = { viewModel.updateClearChem(it) },
-                                onResetClearChem = { viewModel.resetClearChem() }
-                            )
+                            AppScreen.SETTINGS -> {
+                                val depthStatus by viewModel.depthEngineTelemetry.collectAsState()
+                                SettingsScreen(
+                                    settings = settings,
+                                    diagnostics = diagnostics,
+                                    atmosphereBitmap = atmosphereBitmap,
+                                    depthEngineStatus = depthStatus,
+                                    onBack = { viewModel.navigateTo(AppScreen.CAMERA) },
+                                    onUpdateSettings = { viewModel.updateSettings(it) },
+                                    onUpdateClearChem = { viewModel.updateClearChem(it) },
+                                    onResetClearChem = { viewModel.resetClearChem() }
+                                )
+                            }
                         }
                     }
                 }

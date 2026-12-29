@@ -6,6 +6,9 @@ import ai.onnxruntime.OrtSession
 import android.content.Context
 import android.graphics.Bitmap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.FloatBuffer
@@ -15,48 +18,124 @@ import java.nio.FloatBuffer
  *
  * - Model bundled in `app/src/main/assets/depth_anything_v2_small_q8.onnx` (26 MB, Apache 2.0).
  * - Copies once to `noBackupFilesDir` so ORT memory-maps the graph without duplicating 26MB on heap.
- * - Runs on dynamic 3:4 / 4:3 patch-aligned resolution (`266×350` / `350×266`, multiples of 14)
- *   using XNNPACK/ARM64 CPU threads tuned for Snapdragon 695.
- * - Returns a smooth normalized relative depth map D(x, y) in [0f..1f] where 1.0 = closest,
- *   0.0 = farthest (using robust 1st–99th percentile normalization).
+ * - Tries XNNPACK first; if the device/ORT graph rejects XNNPACK, cleanly retries standard ARM64 CPU.
+ * - Exposes live diagnostic status for Settings -> SENSOR TELEMETRY.
+ * - Normalizes raw disparity with robust 2nd–98th percentile clamping (1.0 = near, 0.0 = far).
  */
 class MonocularDepthEstimator(private val context: Context) {
 
     data class RelativeDepthMap(
         val values: FloatArray,
         val width: Int,
-        val height: Int
+        val height: Int,
+        val inferenceMs: Long
     )
+
+    data class EngineStatus(
+        val isNeuralActive: Boolean = false,
+        val modelName: String = MODEL_DISPLAY_NAME,
+        val detail: String = "Checking asset..."
+    ) {
+        fun formatTelemetry(): String {
+            return if (isNeuralActive) {
+                "Neural ($modelName) · $detail"
+            } else {
+                "Fallback (ML Kit) · $detail"
+            }
+        }
+    }
 
     private val lock = Any()
     private var ortEnv: OrtEnvironment? = null
     private var ortSession: OrtSession? = null
     private var inputName: String = "pixel_values"
+    private var backendLabel: String = "CPU"
     private var initFailed: Boolean = false
+
+    private val _status = MutableStateFlow(EngineStatus())
+    val status: StateFlow<EngineStatus> = _status.asStateFlow()
+
+    /**
+     * Verifies asset existence and initializes the ONNX Runtime session on a background thread
+     * so Settings -> SENSOR TELEMETRY reports verified neural status immediately.
+     */
+    suspend fun warmupAndReportStatus(): EngineStatus = withContext(Dispatchers.IO) {
+        val session = ensureSession()
+        if (session != null) {
+            _status.value
+        } else {
+            _status.value
+        }
+    }
 
     private fun ensureSession(): OrtSession? = synchronized(lock) {
         if (ortSession != null) return ortSession
         if (initFailed) return null
 
-        return runCatching {
-            val modelFile = ensureModelFileOnDisk() ?: return null
-            val env = OrtEnvironment.getEnvironment()
+        val modelFile = ensureModelFileOnDisk()
+        if (modelFile == null) {
+            initFailed = true
+            _status.value = EngineStatus(
+                isNeuralActive = false,
+                detail = "Asset missing or invalid ($MODEL_ASSET_NAME)"
+            )
+            return null
+        }
+
+        val sizeMb = String.format("%.1f MB", modelFile.length() / (1024.0 * 1024.0))
+        val env = runCatching { OrtEnvironment.getEnvironment() }.getOrElse { err ->
+            initFailed = true
+            _status.value = EngineStatus(
+                isNeuralActive = false,
+                detail = "ORT env error: ${err.javaClass.simpleName}"
+            )
+            return null
+        }
+
+        // Attempt 1: XNNPACK + ALL_OPT (fast on Snapdragon 695 ARM64 NEON).
+        val xnnAttempt = runCatching {
             val opts = OrtSession.SessionOptions().apply {
                 setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                 setIntraOpNumThreads(4)
                 setInterOpNumThreads(1)
-                // Enable XNNPACK for fast ARM64 NEON execution; safely skip NNAPI on DynamicQuantizeLinear ops.
-                runCatching { addXnnpack(emptyMap()) }
+                addXnnpack(emptyMap())
             }
             val session = env.createSession(modelFile.absolutePath, opts)
-            inputName = session.inputNames.firstOrNull() ?: "pixel_values"
-            ortEnv = env
-            ortSession = session
+            backendLabel = "XNNPACK"
             session
-        }.getOrElse {
-            initFailed = true
-            null
         }
+
+        val createdSession = xnnAttempt.getOrElse {
+            // Attempt 2: Standard CPU ORT backend (handles DynamicQuantizeLinear graphs cleanly on all HALs).
+            val cpuAttempt = runCatching {
+                val opts = OrtSession.SessionOptions().apply {
+                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
+                    setIntraOpNumThreads(4)
+                    setInterOpNumThreads(1)
+                }
+                val session = env.createSession(modelFile.absolutePath, opts)
+                backendLabel = "CPU"
+                session
+            }
+            cpuAttempt.getOrElse { err ->
+                initFailed = true
+                val msg = err.message?.take(48) ?: err.javaClass.simpleName
+                _status.value = EngineStatus(
+                    isNeuralActive = false,
+                    detail = "Init failed: $msg"
+                )
+                return null
+            }
+        }
+
+        inputName = createdSession.inputNames.firstOrNull() ?: "pixel_values"
+        ortEnv = env
+        ortSession = createdSession
+        _status.value = EngineStatus(
+            isNeuralActive = true,
+            detail = "Loaded ($sizeMb, $backendLabel)"
+        )
+        return createdSession
     }
 
     private fun ensureModelFileOnDisk(): File? {
@@ -85,25 +164,25 @@ class MonocularDepthEstimator(private val context: Context) {
     }
 
     /**
-     * Runs on-device Depth Anything V2 inference and bilinearly resizes D(x, y) to `(targetW, targetH)`.
+     * Runs on-device Depth Anything V2 inference on an ALREADY upright RGB bitmap and
+     * bilinearly resizes D(x, y) to exact `(targetW, targetH)` matching upright orientation.
      */
     suspend fun estimateDepth(
-        source: Bitmap,
+        uprightSource: Bitmap,
         targetW: Int,
         targetH: Int
     ): RelativeDepthMap? = withContext(Dispatchers.Default) {
         val session = ensureSession() ?: return@withContext null
         val env = ortEnv ?: return@withContext null
 
-        // Patch-aligned 3:4 / 4:3 input dimensions (multiples of 14 inside 256..384 sweet spot).
-        val isPortrait = source.height >= source.width
+        val isPortrait = uprightSource.height >= uprightSource.width
         val inW = if (isPortrait) 266 else 350
         val inH = if (isPortrait) 350 else 266
 
-        val scaled = Bitmap.createScaledBitmap(source, inW, inH, true)
+        val scaled = Bitmap.createScaledBitmap(uprightSource, inW, inH, true)
         val pixels = IntArray(inW * inH)
         scaled.getPixels(pixels, 0, inW, 0, 0, inW, inH)
-        if (scaled !== source && !scaled.isRecycled) scaled.recycle()
+        if (scaled !== uprightSource && !scaled.isRecycled) scaled.recycle()
 
         val planeSize = inW * inH
         val inputArray = FloatArray(3 * planeSize)
@@ -123,22 +202,16 @@ class MonocularDepthEstimator(private val context: Context) {
         }
 
         val shape = longArrayOf(1L, 3L, inH.toLong(), inW.toLong())
+        val t0 = System.nanoTime()
 
         synchronized(lock) {
-            runCatching {
+            val result = runCatching {
                 OnnxTensor.createTensor(env, FloatBuffer.wrap(inputArray), shape).use { inputTensor ->
                     session.run(mapOf(inputName to inputTensor)).use { results ->
                         val outTensor = results.get(0) as? OnnxTensor ?: return@use null
-                        val outInfo = outTensor.info.shape
-                        val outH: Int
-                        val outW: Int
-                        if (outInfo.size >= 3) {
-                            outH = outInfo[outInfo.size - 2].toInt().coerceAtLeast(1)
-                            outW = outInfo[outInfo.size - 1].toInt().coerceAtLeast(1)
-                        } else {
-                            outH = inH
-                            outW = inW
-                        }
+                        val outShape = outTensor.info.shape
+                        val outH = if (outShape.size >= 2) outShape[outShape.size - 2].toInt().coerceAtLeast(1) else inH
+                        val outW = if (outShape.size >= 1) outShape[outShape.size - 1].toInt().coerceAtLeast(1) else inW
 
                         val fb = outTensor.floatBuffer
                         fb.rewind()
@@ -147,24 +220,37 @@ class MonocularDepthEstimator(private val context: Context) {
                         val rawDepth = FloatArray(rawCount)
                         fb.get(rawDepth, 0, rawCount)
 
-                        val normalized = normalizeRobust(rawDepth)
+                        val normalized = normalizePercentile2To98(rawDepth)
                         val resized = if (outW == targetW && outH == targetH) {
                             normalized
                         } else {
                             upsampleBilinear(normalized, outW, outH, targetW, targetH)
                         }
-                        RelativeDepthMap(resized, targetW, targetH)
+                        val elapsedMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+                        _status.value = EngineStatus(
+                            isNeuralActive = true,
+                            detail = "Active ($backendLabel, ${elapsedMs}ms)"
+                        )
+                        RelativeDepthMap(resized, targetW, targetH, elapsedMs)
                     }
                 }
-            }.getOrNull()
+            }
+            result.getOrElse { err ->
+                val msg = err.message?.take(48) ?: err.javaClass.simpleName
+                _status.value = EngineStatus(
+                    isNeuralActive = false,
+                    detail = "Inference error: $msg"
+                )
+                null
+            }
         }
     }
 
     /**
-     * Robust 1st–99th percentile normalization mapping relative disparity to [0..1]
-     * (1.0 = nearest foreground, 0.0 = farthest background) without outlier squashing.
+     * Robust 2nd–98th percentile normalization mapping relative disparity to [0..1]
+     * (1.0 = nearest foreground, 0.0 = farthest background) to prevent outlier squashing.
      */
-    private fun normalizeRobust(raw: FloatArray): FloatArray {
+    private fun normalizePercentile2To98(raw: FloatArray): FloatArray {
         val sampleStep = (raw.size / 4096).coerceAtLeast(1)
         val sampleCount = (raw.size + sampleStep - 1) / sampleStep
         val samples = FloatArray(sampleCount)
@@ -176,8 +262,8 @@ class MonocularDepthEstimator(private val context: Context) {
             i += sampleStep
         }
         samples.sort(0, sIdx)
-        val pLow = samples[(sIdx * 0.01f).toInt().coerceIn(0, (sIdx - 1).coerceAtLeast(0))]
-        val pHigh = samples[(sIdx * 0.99f).toInt().coerceIn(0, (sIdx - 1).coerceAtLeast(0))]
+        val pLow = samples[(sIdx * 0.02f).toInt().coerceIn(0, (sIdx - 1).coerceAtLeast(0))]
+        val pHigh = samples[(sIdx * 0.98f).toInt().coerceIn(0, (sIdx - 1).coerceAtLeast(0))]
         val span = (pHigh - pLow).coerceAtLeast(1e-4f)
         val invSpan = 1f / span
 
@@ -217,12 +303,12 @@ class MonocularDepthEstimator(private val context: Context) {
     fun close() = synchronized(lock) {
         runCatching { ortSession?.close() }
         ortSession = null
-        // OrtEnvironment is a process-wide singleton; keep it alive safely.
         ortEnv = null
     }
 
     companion object {
         const val MODEL_ASSET_NAME = "depth_anything_v2_small_q8.onnx"
+        const val MODEL_DISPLAY_NAME = "Depth Anything V2 Small Q8"
         private const val MIN_MODEL_BYTES = 10_000_000L
     }
 }

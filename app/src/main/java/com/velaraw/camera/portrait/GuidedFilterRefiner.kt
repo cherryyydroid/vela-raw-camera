@@ -16,7 +16,9 @@ object GuidedFilterRefiner {
         rawMask: FloatArray,
         width: Int,
         height: Int,
-        strength: Float
+        strength: Float,
+        radiusOverride: Int? = null,
+        epsOverride: Float? = null
     ): FloatArray {
         val clampedStrength = strength.coerceIn(0f, 1f)
         val n = width * height
@@ -76,9 +78,13 @@ object GuidedFilterRefiner {
             }
         }
 
-        // Tuned radius & regularization for crisp hair strands without bleeding into sky.
-        val radius = (minOf(sw, sh) * (0.011f + clampedStrength * 0.009f)).toInt().coerceIn(2, 10)
-        val eps = 0.00025f + (1f - clampedStrength) * 0.016f
+        // Tuned radius & regularization (or caller override for ~14px flat-surface depth smoothing).
+        val radius = if (radiusOverride != null) {
+            (radiusOverride / subsample).coerceIn(2, 18)
+        } else {
+            (minOf(sw, sh) * (0.011f + clampedStrength * 0.009f)).toInt().coerceIn(2, 10)
+        }
+        val eps = epsOverride ?: (0.00025f + (1f - clampedStrength) * 0.016f)
 
         val meanR = boxFilter(rSub, sw, sh, radius)
         val meanG = boxFilter(gSub, sw, sh, radius)
