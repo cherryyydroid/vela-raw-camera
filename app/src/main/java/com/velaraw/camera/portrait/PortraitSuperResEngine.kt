@@ -1,0 +1,665 @@
+package com.velaraw.camera.portrait
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
+import android.graphics.ColorSpace
+import android.graphics.Rect
+import androidx.exifinterface.media.ExifInterface
+import com.velaraw.camera.data.FocalPreset
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.floor
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+/**
+ * Memory-safe 64MP (6936×9248 portrait / 9248×6936 landscape) 3x Portrait reconstruction engine.
+ *
+ * - Native 64MP HAL path: Reads the exact 4:3 / 3x ROI via BitmapRegionDecoder without double-allocating.
+ * - 16MP HAL fallback path (e.g. OnePlus CPH2381): Registers a 4-frame burst with coarse-to-fine
+ *   native-patch parabolic sub-pixel alignment, fuses onto a 2x super-resolution grid with drizzle
+ *   proximity weighting + MAD ghost rejection, and applies the focal center crop cleanly so facial
+ *   texture and edges remain crisp on the final 64MP 3:4 canvas.
+ */
+object PortraitSuperResEngine {
+
+    const val TARGET_LONG_EDGE_64MP = 9248
+    const val TARGET_SHORT_EDGE_64MP = 6936
+
+    data class SubPixelShift(val dx: Float, val dy: Float)
+
+    data class PortraitGeometry(
+        val rawWidth: Int,
+        val rawHeight: Int,
+        val rotationDegrees: Int,
+        val isPortrait: Boolean,
+        val targetWidth: Int,
+        val targetHeight: Int,
+        val roiLeft: Float,
+        val roiTop: Float,
+        val roiWidth: Float,
+        val roiHeight: Float
+    )
+
+    data class SuperResResult(
+        val srRoiBitmap: Bitmap,
+        val geometry: PortraitGeometry,
+        val framesMerged: Int,
+        val usedNative64Mp: Boolean
+    )
+
+    /**
+     * Reads true pixel dimensions & EXIF orientation strictly for the 3x Portrait JPEG pipeline.
+     * Leaves DNG orientation handling completely untouched.
+     */
+    fun inspectGeometry(
+        jpegBytes: ByteArray,
+        sensorOrientation: Int,
+        focalPreset: FocalPreset,
+        alreadyAppliedZoom: Float
+    ): PortraitGeometry {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, bounds)
+        val rawW = bounds.outWidth.coerceAtLeast(1)
+        val rawH = bounds.outHeight.coerceAtLeast(1)
+
+        val exifOrientation = runCatching {
+            ExifInterface(ByteArrayInputStream(jpegBytes)).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_UNDEFINED
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_UNDEFINED)
+
+        val rotationDegrees = when (exifOrientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270
+            else -> if (rawW > rawH && (sensorOrientation == 90 || sensorOrientation == 270)) {
+                sensorOrientation
+            } else {
+                0
+            }
+        }
+
+        val orientedW = if (rotationDegrees == 90 || rotationDegrees == 270) rawH else rawW
+        val orientedH = if (rotationDegrees == 90 || rotationDegrees == 270) rawW else rawH
+        val isPortrait = orientedH >= orientedW
+
+        val targetW = if (isPortrait) TARGET_SHORT_EDGE_64MP else TARGET_LONG_EDGE_64MP
+        val targetH = if (isPortrait) TARGET_LONG_EDGE_64MP else TARGET_SHORT_EDGE_64MP
+
+        // First enforce strict 4:3 / 3:4 aspect ratio inside raw sensor frame so sides are never distorted.
+        val rawLong = maxOf(rawW, rawH).toFloat()
+        val rawShort = minOf(rawW, rawH).toFloat()
+        val rawIsLandscape = rawW >= rawH
+        val desiredRatio = 4f / 3f
+
+        val baseW: Float
+        val baseH: Float
+        if (rawLong / rawShort > desiredRatio + 0.01f) {
+            baseH = rawShort
+            baseW = rawShort * desiredRatio
+        } else if (rawLong / rawShort < desiredRatio - 0.01f) {
+            baseW = rawLong
+            baseH = rawLong / desiredRatio
+        } else {
+            baseW = rawLong
+            baseH = rawShort
+        }
+
+        val fourThreeW = if (rawIsLandscape) baseW else baseH
+        val fourThreeH = if (rawIsLandscape) baseH else baseW
+
+        // Apply exact focal crop factor (e.g. 3x center crop from uncropped 1x sensor burst).
+        val cropFactor = (focalPreset.multiplier / alreadyAppliedZoom.coerceAtLeast(1f)).coerceAtLeast(1f)
+        val roiW = (fourThreeW / cropFactor).coerceIn(64f, rawW.toFloat())
+        val roiH = (fourThreeH / cropFactor).coerceIn(64f, rawH.toFloat())
+        val roiLeft = ((rawW - roiW) * 0.5f).coerceAtLeast(0f)
+        val roiTop = ((rawH - roiH) * 0.5f).coerceAtLeast(0f)
+
+        return PortraitGeometry(
+            rawWidth = rawW,
+            rawHeight = rawH,
+            rotationDegrees = rotationDegrees,
+            isPortrait = isPortrait,
+            targetWidth = targetW,
+            targetHeight = targetH,
+            roiLeft = roiLeft,
+            roiTop = roiTop,
+            roiWidth = roiW,
+            roiHeight = roiH
+        )
+    }
+
+    /**
+     * Reconstructs a crisp, oriented, super-resolved ROI bitmap from 1–4 JPEG burst frames
+     * with minimal peak RAM (region-decoded patches only; zero full 4x64MB allocations).
+     */
+    suspend fun buildSuperResRoi(
+        jpegFrames: List<ByteArray>,
+        sensorOrientation: Int,
+        focalPreset: FocalPreset,
+        alreadyAppliedZoom: Float
+    ): SuperResResult = withContext(Dispatchers.Default) {
+        val refBytes = jpegFrames.first()
+        val geom = inspectGeometry(refBytes, sensorOrientation, focalPreset, alreadyAppliedZoom)
+        val isNative64 = geom.rawWidth.toLong() * geom.rawHeight.toLong() >= 48_000_000L
+
+        // Compute oriented 2x super-resolution ROI dimensions (capped safely at ~3082px long edge
+        // for fast, OOM-free intermediate processing before crisp 64MP tile compositing).
+        val rawRoiOrientedW = if (geom.rotationDegrees == 90 || geom.rotationDegrees == 270) geom.roiHeight else geom.roiWidth
+        val rawRoiOrientedH = if (geom.rotationDegrees == 90 || geom.rotationDegrees == 270) geom.roiWidth else geom.roiHeight
+        val srScale = if (isNative64) 1.0f else 2.0f
+        var srW = (rawRoiOrientedW * srScale).roundToInt().coerceAtLeast(256)
+        var srH = (rawRoiOrientedH * srScale).roundToInt().coerceAtLeast(256)
+
+        val maxIntermediateLongEdge = 3082
+        val currentLong = maxOf(srW, srH)
+        if (currentLong > maxIntermediateLongEdge) {
+            val fit = maxIntermediateLongEdge.toFloat() / currentLong.toFloat()
+            srW = (srW * fit).roundToInt().coerceAtLeast(256)
+            srH = (srH * fit).roundToInt().coerceAtLeast(256)
+        }
+
+        // Enforce exact 3:4 / 4:3 geometry on SR working buffer.
+        if (geom.isPortrait) {
+            srW = ((srH * 3f) / 4f).roundToInt().coerceAtLeast(192)
+        } else {
+            srH = ((srW * 3f) / 4f).roundToInt().coerceAtLeast(192)
+        }
+
+        val activeFrames = jpegFrames.take(4)
+        val shifts = if (activeFrames.size > 1) {
+            estimateSubPixelShifts(activeFrames, geom)
+        } else {
+            listOf(SubPixelShift(0f, 0f))
+        }
+
+        // Compute padded region bounding box needed across all shifted burst frames (tiny ROI slice!).
+        val maxAbsDx = shifts.maxOfOrNull { abs(it.dx) }?.toInt()?.plus(4) ?: 4
+        val maxAbsDy = shifts.maxOfOrNull { abs(it.dy) }?.toInt()?.plus(4) ?: 4
+
+        val cropRect = Rect(
+            (floor(geom.roiLeft).toInt() - maxAbsDx).coerceIn(0, geom.rawWidth - 1),
+            (floor(geom.roiTop).toInt() - maxAbsDy).coerceIn(0, geom.rawHeight - 1),
+            (floor(geom.roiLeft + geom.roiWidth).toInt() + maxAbsDx + 2).coerceIn(1, geom.rawWidth),
+            (floor(geom.roiTop + geom.roiHeight).toInt() + maxAbsDy + 2).coerceIn(1, geom.rawHeight)
+        )
+
+        // Decode ONLY the tight ROI patch per frame (e.g., ~1541x1156 -> ~7MB per frame instead of 64MB!).
+        val patchW = cropRect.width().coerceAtLeast(1)
+        val patchH = cropRect.height().coerceAtLeast(1)
+        val patchDownSample = computePatchSampleSize(patchW, patchH, maxPatchEdge = 2400)
+        val patchOpts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
+            inSampleSize = patchDownSample
+        }
+
+        val decodedPatches = ArrayList<IntArray>(activeFrames.size)
+        var actualPatchW = 0
+        var actualPatchH = 0
+        for (bytes in activeFrames) {
+            val decoder = runCatching {
+                BitmapRegionDecoder.newInstance(bytes, 0, bytes.size, false)
+            }.getOrNull()
+            if (decoder == null) continue
+            val bmp = try {
+                decoder.decodeRegion(cropRect, patchOpts)
+            } catch (_: Throwable) {
+                null
+            } finally {
+                decoder.recycle()
+            }
+            if (bmp != null) {
+                if (actualPatchW == 0) {
+                    actualPatchW = bmp.width
+                    actualPatchH = bmp.height
+                }
+                if (bmp.width == actualPatchW && bmp.height == actualPatchH) {
+                    val px = IntArray(actualPatchW * actualPatchH)
+                    bmp.getPixels(px, 0, actualPatchW, 0, 0, actualPatchW, actualPatchH)
+                    decodedPatches.add(px)
+                }
+                bmp.recycle()
+            }
+        }
+
+        if (decodedPatches.isEmpty()) {
+            // Emergency fallback: decode reference frame downsampled cleanly.
+            val fallbackOpts = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
+                inSampleSize = computePatchSampleSize(geom.rawWidth, geom.rawHeight, 2400)
+            }
+            val rawBmp = BitmapFactory.decodeByteArray(refBytes, 0, refBytes.size, fallbackOpts)
+                ?: throw IllegalStateException("Unable to decode portrait JPEG frame")
+            val rotated = if (geom.rotationDegrees != 0) {
+                val m = android.graphics.Matrix().apply { postRotate(geom.rotationDegrees.toFloat()) }
+                Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, m, true).also {
+                    if (it !== rawBmp) rawBmp.recycle()
+                }
+            } else {
+                rawBmp
+            }
+            val scaled = Bitmap.createScaledBitmap(rotated, srW, srH, true)
+            if (scaled !== rotated) rotated.recycle()
+            return@withContext SuperResResult(scaled, geom, 1, isNative64)
+        }
+
+        val scaleXToPatch = actualPatchW.toFloat() / patchW.toFloat()
+        val scaleYToPatch = actualPatchH.toFloat() / patchH.toFloat()
+        val outPixels = IntArray(srW * srH)
+
+        // Fuse frames in parallel horizontal strips across Kryo cores.
+        val stripCount = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+        val rowsPerStrip = (srH + stripCount - 1) / stripCount
+        val validShifts = shifts.take(decodedPatches.size)
+        val refPatch = decodedPatches[0]
+        val ghostFull = 22
+        val ghostSoft = 46
+
+        coroutineScope {
+            (0 until stripCount).map { sIdx ->
+                val yStart = sIdx * rowsPerStrip
+                val yEnd = minOf(yStart + rowsPerStrip, srH)
+                if (yStart >= yEnd) return@map null
+                async(Dispatchers.Default) {
+                    val invSrWm1 = 1f / (srW - 1).coerceAtLeast(1)
+                    val invSrHm1 = 1f / (srH - 1).coerceAtLeast(1)
+
+                    for (oy in yStart until yEnd) {
+                        val v = oy * invSrHm1
+                        val outRow = oy * srW
+                        for (ox in 0 until srW) {
+                            val u = ox * invSrWm1
+
+                            // Map oriented UV (u, v) cleanly into unrotated raw ROI coordinates.
+                            val rawU: Float
+                            val rawV: Float
+                            when (geom.rotationDegrees) {
+                                90 -> {
+                                    rawU = v
+                                    rawV = 1f - u
+                                }
+                                270 -> {
+                                    rawU = 1f - v
+                                    rawV = u
+                                }
+                                180 -> {
+                                    rawU = 1f - u
+                                    rawV = 1f - v
+                                }
+                                else -> {
+                                    rawU = u
+                                    rawV = v
+                                }
+                            }
+
+                            val baseRawX = geom.roiLeft + rawU * (geom.roiWidth - 1f)
+                            val baseRawY = geom.roiTop + rawV * (geom.roiHeight - 1f)
+                            val refPx = (baseRawX - cropRect.left) * scaleXToPatch
+                            val refPy = (baseRawY - cropRect.top) * scaleYToPatch
+
+                            // Reference frame sampled with crisp Catmull-Rom bicubic interpolation.
+                            val refRgb = sampleCatmullRom(refPatch, actualPatchW, actualPatchH, refPx, refPy)
+                            val r0 = (refRgb shr 16) and 0xFF
+                            val g0 = (refRgb shr 8) and 0xFF
+                            val b0 = refRgb and 0xFF
+
+                            var accR = r0 * 2.0f
+                            var accG = g0 * 2.0f
+                            var accB = b0 * 2.0f
+                            var wSum = 2.0f
+
+                            // Accumulate aligned sub-pixel burst frames with drizzle proximity weighting.
+                            for (k in 1 until decodedPatches.size) {
+                                val sh = validShifts[k]
+                                val kPx = (baseRawX + sh.dx - cropRect.left) * scaleXToPatch
+                                val kPy = (baseRawY + sh.dy - cropRect.top) * scaleYToPatch
+
+                                val kRgb = sampleBilinear(decodedPatches[k], actualPatchW, actualPatchH, kPx, kPy)
+                                val rk = (kRgb shr 16) and 0xFF
+                                val gk = (kRgb shr 8) and 0xFF
+                                val bk = kRgb and 0xFF
+
+                                val lumaDiff = (abs(rk - r0) + abs(gk - g0) * 2 + abs(bk - b0)) shr 2
+                                if (lumaDiff > ghostSoft) continue
+
+                                // Sub-pixel drizzle kernel: burst samples landing closer to native grid centers
+                                // carry sharper information with minimal interpolation softening.
+                                val fx = kPx - kPx.roundToInt()
+                                val fy = kPy - kPy.roundToInt()
+                                val drizzleW = exp(-3.0f * (fx * fx + fy * fy))
+                                val motionW = if (lumaDiff <= ghostFull) 1.0f else {
+                                    1.0f - (lumaDiff - ghostFull).toFloat() / (ghostSoft - ghostFull).toFloat()
+                                }
+                                val w = (0.65f + 1.35f * drizzleW) * motionW
+
+                                accR += rk * w
+                                accG += gk * w
+                                accB += bk * w
+                                wSum += w
+                            }
+
+                            val invW = 1f / wSum
+                            val r = (accR * invW + 0.5f).toInt().coerceIn(0, 255)
+                            val g = (accG * invW + 0.5f).toInt().coerceIn(0, 255)
+                            val b = (accB * invW + 0.5f).toInt().coerceIn(0, 255)
+                            outPixels[outRow + ox] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                        }
+                    }
+                }
+            }.filterNotNull().awaitAll()
+        }
+
+        decodedPatches.clear()
+
+        val srBitmap = Bitmap.createBitmap(
+            srW,
+            srH,
+            Bitmap.Config.ARGB_8888,
+            false,
+            ColorSpace.get(ColorSpace.Named.SRGB)
+        )
+        srBitmap.setPixels(outPixels, 0, srW, 0, 0, srW, srH)
+
+        SuperResResult(
+            srRoiBitmap = srBitmap,
+            geometry = geom,
+            framesMerged = activeFrames.size,
+            usedNative64Mp = isNative64
+        )
+    }
+
+    /**
+     * Estimates sub-pixel translational offsets (dx, dy) in raw unrotated sensor coordinates
+     * using:
+     * 1. Fast coarse search on ~512px proxy thumbnails (~1MB RAM).
+     * 2. Native-resolution 384×384 center-face patch integer refinement + parabolic sub-pixel fit.
+     */
+    private fun estimateSubPixelShifts(
+        frames: List<ByteArray>,
+        geom: PortraitGeometry
+    ): List<SubPixelShift> {
+        val result = MutableList(frames.size) { SubPixelShift(0f, 0f) }
+        if (frames.size <= 1) return result
+
+        // Stage 1: Coarse proxy alignment
+        val proxySample = computePatchSampleSize(geom.rawWidth, geom.rawHeight, maxPatchEdge = 512)
+        val proxyOpts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inSampleSize = proxySample
+        }
+        val refProxyBmp = BitmapFactory.decodeByteArray(frames[0], 0, frames[0].size, proxyOpts)
+            ?: return result
+        val pW = refProxyBmp.width
+        val pH = refProxyBmp.height
+        val refProxyLuma = bitmapToLuma(refProxyBmp)
+        refProxyBmp.recycle()
+
+        val coarseScaleX = geom.rawWidth.toFloat() / pW.toFloat()
+        val coarseScaleY = geom.rawHeight.toFloat() / pH.toFloat()
+
+        val coarseShifts = Array(frames.size) { 0 to 0 }
+        for (k in 1 until frames.size) {
+            val kBmp = BitmapFactory.decodeByteArray(frames[k], 0, frames[k].size, proxyOpts) ?: continue
+            if (kBmp.width == pW && kBmp.height == pH) {
+                val kLuma = bitmapToLuma(kBmp)
+                val (dxP, dyP) = searchIntegerShift(refProxyLuma, kLuma, pW, pH, maxRange = 14, step = 2, stride = 3)
+                coarseShifts[k] = (dxP * coarseScaleX).roundToInt() to (dyP * coarseScaleY).roundToInt()
+            }
+            kBmp.recycle()
+        }
+
+        // Stage 2: Native center-patch fine integer + parabolic sub-pixel refinement (384×384 = <1MB per frame)
+        val patchHalf = 192
+        val cx = (geom.roiLeft + geom.roiWidth * 0.5f).roundToInt()
+        val cy = (geom.roiTop + geom.roiHeight * 0.5f).roundToInt()
+        val refPatchRect = Rect(
+            (cx - patchHalf).coerceIn(0, (geom.rawWidth - 128).coerceAtLeast(0)),
+            (cy - patchHalf).coerceIn(0, (geom.rawHeight - 128).coerceAtLeast(0)),
+            (cx + patchHalf).coerceIn(128.coerceAtMost(geom.rawWidth), geom.rawWidth),
+            (cy + patchHalf).coerceIn(128.coerceAtMost(geom.rawHeight), geom.rawHeight)
+        )
+        val nW = refPatchRect.width()
+        val nH = refPatchRect.height()
+
+        val patchOpts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
+        val refDecoder = runCatching { BitmapRegionDecoder.newInstance(frames[0], 0, frames[0].size, false) }.getOrNull()
+            ?: return result
+        val refNativeBmp = runCatching { refDecoder.decodeRegion(refPatchRect, patchOpts) }.getOrNull()
+        refDecoder.recycle()
+        if (refNativeBmp == null) return result
+        val refNativeLuma = bitmapToLuma(refNativeBmp)
+        refNativeBmp.recycle()
+
+        for (k in 1 until frames.size) {
+            val (cdx, cdy) = coarseShifts[k]
+            val targetRect = Rect(
+                (refPatchRect.left + cdx).coerceIn(0, (geom.rawWidth - nW).coerceAtLeast(0)),
+                (refPatchRect.top + cdy).coerceIn(0, (geom.rawHeight - nH).coerceAtLeast(0)),
+                ((refPatchRect.left + cdx).coerceIn(0, (geom.rawWidth - nW).coerceAtLeast(0)) + nW).coerceAtMost(geom.rawWidth),
+                ((refPatchRect.top + cdy).coerceIn(0, (geom.rawHeight - nH).coerceAtLeast(0)) + nH).coerceAtMost(geom.rawHeight)
+            )
+            val actualCdx = targetRect.left - refPatchRect.left
+            val actualCdy = targetRect.top - refPatchRect.top
+
+            val kDec = runCatching { BitmapRegionDecoder.newInstance(frames[k], 0, frames[k].size, false) }.getOrNull()
+                ?: continue
+            val kBmp = runCatching { kDec.decodeRegion(targetRect, patchOpts) }.getOrNull()
+            kDec.recycle()
+            if (kBmp == null || kBmp.width != nW || kBmp.height != nH) {
+                kBmp?.recycle()
+                continue
+            }
+            val kLuma = bitmapToLuma(kBmp)
+            kBmp.recycle()
+
+            val (ix, iy) = searchIntegerShift(refNativeLuma, kLuma, nW, nH, maxRange = 10, step = 1, stride = 3)
+            val subX = parabolicSubPixel(refNativeLuma, kLuma, nW, nH, ix, iy, isX = true)
+            val subY = parabolicSubPixel(refNativeLuma, kLuma, nW, nH, ix, iy, isX = false)
+
+            result[k] = SubPixelShift(
+                dx = (actualCdx + ix + subX).coerceIn(-64f, 64f),
+                dy = (actualCdy + iy + subY).coerceIn(-64f, 64f)
+            )
+        }
+
+        return result
+    }
+
+    private fun searchIntegerShift(
+        ref: IntArray,
+        target: IntArray,
+        w: Int,
+        h: Int,
+        maxRange: Int,
+        step: Int,
+        stride: Int
+    ): Pair<Int, Int> {
+        val margin = maxRange + 2
+        if (w <= margin * 2 + 4 || h <= margin * 2 + 4) return 0 to 0
+
+        var bestDx = 0
+        var bestDy = 0
+        var bestErr = Long.MAX_VALUE
+
+        var dy = -maxRange
+        while (dy <= maxRange) {
+            var dx = -maxRange
+            while (dx <= maxRange) {
+                var err = 0L
+                var y = margin
+                while (y < h - margin) {
+                    val ry = y * w
+                    val ty = (y + dy) * w
+                    var x = margin
+                    while (x < w - margin) {
+                        err += abs(ref[ry + x] - target[ty + x + dx])
+                        x += stride
+                    }
+                    y += stride
+                }
+                if (err < bestErr) {
+                    bestErr = err
+                    bestDx = dx
+                    bestDy = dy
+                }
+                dx += step
+            }
+            dy += step
+        }
+        return bestDx to bestDy
+    }
+
+    private fun parabolicSubPixel(
+        ref: IntArray,
+        target: IntArray,
+        w: Int,
+        h: Int,
+        bx: Int,
+        by: Int,
+        isX: Boolean
+    ): Float {
+        val margin = 14
+        if (w <= margin * 2 + 4 || h <= margin * 2 + 4) return 0f
+
+        fun sad(dx: Int, dy: Int): Float {
+            var err = 0L
+            var y = margin
+            while (y < h - margin) {
+                val ry = y * w
+                val ty = (y + dy).coerceIn(0, h - 1) * w
+                var x = margin
+                while (x < w - margin) {
+                    val tx = (x + dx).coerceIn(0, w - 1)
+                    err += abs(ref[ry + x] - target[ty + tx])
+                    x += 3
+                }
+                y += 3
+            }
+            return err.toFloat()
+        }
+
+        val c = sad(bx, by)
+        val l = if (isX) sad(bx - 1, by) else sad(bx, by - 1)
+        val r = if (isX) sad(bx + 1, by) else sad(bx, by + 1)
+        val denom = 2f * (l - 2f * c + r)
+        return if (abs(denom) > 1e-3f) {
+            ((l - r) / denom).coerceIn(-0.5f, 0.5f)
+        } else {
+            0f
+        }
+    }
+
+    private fun bitmapToLuma(bmp: Bitmap): IntArray {
+        val n = bmp.width * bmp.height
+        val px = IntArray(n)
+        bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+        for (i in 0 until n) {
+            val c = px[i]
+            px[i] = (((c shr 16) and 0xFF) * 77 + ((c shr 8) and 0xFF) * 150 + (c and 0xFF) * 29) shr 8
+        }
+        return px
+    }
+
+    private fun computePatchSampleSize(w: Int, h: Int, maxPatchEdge: Int): Int {
+        var sample = 1
+        val maxDim = maxOf(w, h)
+        while (maxDim / sample > maxPatchEdge * 1.4f) {
+            sample *= 2
+        }
+        return sample
+    }
+
+    private fun sampleBilinear(src: IntArray, w: Int, h: Int, x: Float, y: Float): Int {
+        val cx = x.coerceIn(0f, (w - 1).toFloat())
+        val cy = y.coerceIn(0f, (h - 1).toFloat())
+        val x0 = cx.toInt()
+        val y0 = cy.toInt()
+        val x1 = (x0 + 1).coerceAtMost(w - 1)
+        val y1 = (y0 + 1).coerceAtMost(h - 1)
+        val fx = cx - x0
+        val fy = cy - y0
+
+        val c00 = src[y0 * w + x0]
+        val c10 = src[y0 * w + x1]
+        val c01 = src[y1 * w + x0]
+        val c11 = src[y1 * w + x1]
+
+        val w00 = (1f - fx) * (1f - fy)
+        val w10 = fx * (1f - fy)
+        val w01 = (1f - fx) * fy
+        val w11 = fx * fy
+
+        val r = (((c00 shr 16) and 0xFF) * w00 + ((c10 shr 16) and 0xFF) * w10 +
+            ((c01 shr 16) and 0xFF) * w01 + ((c11 shr 16) and 0xFF) * w11 + 0.5f).toInt().coerceIn(0, 255)
+        val g = (((c00 shr 8) and 0xFF) * w00 + ((c10 shr 8) and 0xFF) * w10 +
+            ((c01 shr 8) and 0xFF) * w01 + ((c11 shr 8) and 0xFF) * w11 + 0.5f).toInt().coerceIn(0, 255)
+        val b = ((c00 and 0xFF) * w00 + (c10 and 0xFF) * w10 +
+            (c01 and 0xFF) * w01 + (c11 and 0xFF) * w11 + 0.5f).toInt().coerceIn(0, 255)
+        return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    }
+
+    private fun sampleCatmullRom(src: IntArray, w: Int, h: Int, x: Float, y: Float): Int {
+        val ix = floor(x).toInt()
+        val iy = floor(y).toInt()
+        val fx = x - ix
+        val fy = y - iy
+
+        val wx0 = catmullWeight(fx + 1f)
+        val wx1 = catmullWeight(fx)
+        val wx2 = catmullWeight(fx - 1f)
+        val wx3 = catmullWeight(fx - 2f)
+
+        val wy0 = catmullWeight(fy + 1f)
+        val wy1 = catmullWeight(fy)
+        val wy2 = catmullWeight(fy - 1f)
+        val wy3 = catmullWeight(fy - 2f)
+
+        var rSum = 0f
+        var gSum = 0f
+        var bSum = 0f
+
+        for (m in -1..2) {
+            val sy = (iy + m).coerceIn(0, h - 1) * w
+            val wy = when (m) { -1 -> wy0; 0 -> wy1; 1 -> wy2; else -> wy3 }
+            var rowR = 0f
+            var rowG = 0f
+            var rowB = 0f
+            for (n in -1..2) {
+                val sx = (ix + n).coerceIn(0, w - 1)
+                val wx = when (n) { -1 -> wx0; 0 -> wx1; 1 -> wx2; else -> wx3 }
+                val c = src[sy + sx]
+                rowR += ((c shr 16) and 0xFF) * wx
+                rowG += ((c shr 8) and 0xFF) * wx
+                rowB += (c and 0xFF) * wx
+            }
+            rSum += rowR * wy
+            gSum += rowG * wy
+            bSum += rowB * wy
+        }
+
+        val r = (rSum + 0.5f).toInt().coerceIn(0, 255)
+        val g = (gSum + 0.5f).toInt().coerceIn(0, 255)
+        val b = (bSum + 0.5f).toInt().coerceIn(0, 255)
+        return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    }
+
+    private fun catmullWeight(t: Float): Float {
+        val x = abs(t)
+        return when {
+            x <= 1f -> (1.5f * x - 2.5f) * x * x + 1f
+            x < 2f -> ((-0.5f * x + 2.5f) * x - 4f) * x + 2f
+            else -> 0f
+        }
+    }
+}

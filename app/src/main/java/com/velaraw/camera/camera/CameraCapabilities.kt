@@ -26,7 +26,11 @@ data class CameraProfile(
     val jpegSizeDefault: Size?,
     val jpegSizeMaxRes: Size?,
     val previewSize: Size,
-    val diagnostics: SensorDiagnostics
+    val diagnostics: SensorDiagnostics,
+    val portraitJpegSize4x3: Size? = null,
+    val portraitNative64MpSize: Size? = null,
+    val portraitPhysicalCameraId: String? = null,
+    val portraitUsesMaxResMap: Boolean = false
 )
 
 object CameraCapabilities {
@@ -158,6 +162,10 @@ object CameraCapabilities {
             focalLengthMm = focalLengthMm
         )
 
+        // 3x Portrait dedicated probe: enforce strict 4:3 ratio (never 9:16 / 2160x3840) and
+        // inspect all back-facing logical + physical camera IDs and stream maps for native 64MP (9248x6936).
+        val portraitProbe = probePortrait4x3Stream(manager, chosenId, chars, backIds)
+
         return CameraProfile(
             cameraId = chosenId,
             characteristics = chars,
@@ -169,8 +177,136 @@ object CameraCapabilities {
             jpegSizeDefault = jpegSizeDefault,
             jpegSizeMaxRes = jpegSizeMaxRes,
             previewSize = previewSize,
-            diagnostics = diagnostics
+            diagnostics = diagnostics,
+            portraitJpegSize4x3 = portraitProbe.bestDefault4x3,
+            portraitNative64MpSize = portraitProbe.native64MpSize,
+            portraitPhysicalCameraId = portraitProbe.physicalCameraId,
+            portraitUsesMaxResMap = portraitProbe.usesMaxResMap
         )
+    }
+
+    private data class PortraitStreamProbe(
+        val bestDefault4x3: Size?,
+        val native64MpSize: Size?,
+        val physicalCameraId: String?,
+        val usesMaxResMap: Boolean
+    )
+
+    private fun probePortrait4x3Stream(
+        manager: CameraManager,
+        primaryId: String,
+        primaryChars: CameraCharacteristics,
+        backIds: List<String>
+    ): PortraitStreamProbe {
+        val primaryDefaultMap = primaryChars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val primaryMaxResMap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            primaryChars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
+        } else null
+
+        val primaryDefault4x3 = selectLargest4x3(primaryDefaultMap?.getOutputSizes(ImageFormat.JPEG))
+        val primaryMaxRes4x3 = selectLargest4x3(primaryMaxResMap?.getOutputSizes(ImageFormat.JPEG))
+
+        // Prefer primary logical sensor's own 4:3 native 64MP stream first (default map, then max-res map).
+        if (isNative64MpClass(primaryDefault4x3)) {
+            return PortraitStreamProbe(
+                bestDefault4x3 = primaryDefault4x3,
+                native64MpSize = primaryDefault4x3,
+                physicalCameraId = null,
+                usesMaxResMap = false
+            )
+        }
+        if (isNative64MpClass(primaryMaxRes4x3)) {
+            return PortraitStreamProbe(
+                bestDefault4x3 = primaryDefault4x3,
+                native64MpSize = primaryMaxRes4x3,
+                physicalCameraId = null,
+                usesMaxResMap = true
+            )
+        }
+
+        // Next inspect all physical camera IDs exposed under the primary logical camera.
+        val physicalIds = primaryChars.physicalCameraIds
+        for (physId in physicalIds) {
+            val pChars = runCatching { manager.getCameraCharacteristics(physId) }.getOrNull() ?: continue
+            val pDef = pChars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val pMax = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                pChars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
+            } else null
+            val pDef64 = selectLargest4x3(pDef?.getOutputSizes(ImageFormat.JPEG))
+            if (isNative64MpClass(pDef64)) {
+                return PortraitStreamProbe(
+                    bestDefault4x3 = primaryDefault4x3 ?: pDef64,
+                    native64MpSize = pDef64,
+                    physicalCameraId = physId,
+                    usesMaxResMap = false
+                )
+            }
+            val pMax64 = selectLargest4x3(pMax?.getOutputSizes(ImageFormat.JPEG))
+            if (isNative64MpClass(pMax64)) {
+                return PortraitStreamProbe(
+                    bestDefault4x3 = primaryDefault4x3 ?: pMax64,
+                    native64MpSize = pMax64,
+                    physicalCameraId = physId,
+                    usesMaxResMap = true
+                )
+            }
+        }
+
+        // Finally probe remaining back-facing logical camera IDs for any exposed 64MP 4:3 stream
+        // (recorded for diagnostic fallback; only attach physical sub-ID when part of primaryChars.physicalCameraIds).
+        for (id in backIds) {
+            if (id == primaryId) continue
+            val oChars = runCatching { manager.getCameraCharacteristics(id) }.getOrNull() ?: continue
+            val oDef = oChars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val oMax = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                oChars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
+            } else null
+            val oDef64 = selectLargest4x3(oDef?.getOutputSizes(ImageFormat.JPEG))
+            if (isNative64MpClass(oDef64) && oChars.physicalCameraIds.isEmpty() && primaryDefault4x3 == null) {
+                return PortraitStreamProbe(
+                    bestDefault4x3 = oDef64,
+                    native64MpSize = oDef64,
+                    physicalCameraId = null,
+                    usesMaxResMap = false
+                )
+            }
+            val oMax64 = selectLargest4x3(oMax?.getOutputSizes(ImageFormat.JPEG))
+            if (isNative64MpClass(oMax64) && physicalIds.contains(id)) {
+                return PortraitStreamProbe(
+                    bestDefault4x3 = primaryDefault4x3,
+                    native64MpSize = oMax64,
+                    physicalCameraId = id,
+                    usesMaxResMap = true
+                )
+            }
+        }
+
+        return PortraitStreamProbe(
+            bestDefault4x3 = primaryDefault4x3,
+            native64MpSize = null,
+            physicalCameraId = null,
+            usesMaxResMap = false
+        )
+    }
+
+    fun isFourByThree(size: Size?): Boolean {
+        if (size == null || size.width <= 0 || size.height <= 0) return false
+        val longSide = maxOf(size.width, size.height).toFloat()
+        val shortSide = minOf(size.width, size.height).toFloat()
+        val ratio = longSide / shortSide
+        return kotlin.math.abs(ratio - (4f / 3f)) <= 0.04f
+    }
+
+    fun isNative64MpClass(size: Size?): Boolean {
+        if (size == null || !isFourByThree(size)) return false
+        val area = size.width.toLong() * size.height.toLong()
+        return area >= 48_000_000L
+    }
+
+    private fun selectLargest4x3(sizes: Array<Size>?): Size? {
+        if (sizes.isNullOrEmpty()) return null
+        return sizes.filter { isFourByThree(it) }
+            .maxByOrNull { it.width.toLong() * it.height.toLong() }
     }
 
     private fun choosePreviewSize(sizes: Array<Size>?): Size {

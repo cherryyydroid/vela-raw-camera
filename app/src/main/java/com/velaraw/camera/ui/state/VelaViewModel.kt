@@ -28,6 +28,7 @@ import com.velaraw.camera.data.SensorDiagnostics
 import com.velaraw.camera.data.VelaSettings
 import com.velaraw.camera.portrait.BokehRenderer
 import com.velaraw.camera.portrait.PortraitDepthEngine
+import com.velaraw.camera.portrait.PortraitSuperResEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -271,7 +272,12 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
 
         val wantRaw = isPortrait || format == FormatMode.RAW_DNG || format == FormatMode.RAW_PLUS_NEUTRAL || s.dualSaveRawAndNeutral
         val wantNeutral = isPortrait || format == FormatMode.RAW_PLUS_NEUTRAL || format == FormatMode.MAX_64MP || s.dualSaveRawAndNeutral
-        val burstCount = if (s.multiFrameDetailMerge) 4 else 1
+        val burstCount = when {
+            isPortrait && cameraEngine.isPortraitNative64MpAvailable() -> 1
+            isPortrait -> 4 // Always capture 4-frame 16MP burst for crisp 2x SR -> 64MP 3x Portrait
+            s.multiFrameDetailMerge -> 4
+            else -> 1
+        }
 
         _isCapturing.value = true
         _shutterFlashTick.value = System.currentTimeMillis()
@@ -298,8 +304,10 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                 var savedDepthUri: Uri? = null
                 var finalW = output.rawSize?.width ?: 0
                 var finalH = output.rawSize?.height ?: 0
+                var portraitFramesMerged = 1
+                var portraitUsedNative64 = false
 
-                // 1. Save untouched, uncolored, unblurred linear Bayer .dng
+                // 1. Save untouched, uncolored, unblurred linear Bayer .dng (orientation handling untouched)
                 if (wantRaw && output.rawFrames.isNotEmpty() && output.captureResult != null && output.rawSize != null) {
                     val mergedRaw = withContext(Dispatchers.Default) {
                         if (output.rawFrames.size > 1) {
@@ -322,10 +330,121 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
-                // 2. Process neutral companion image (and progressive 3x bokeh in Portrait mode)
-                if (wantNeutral && output.jpegFrames.isNotEmpty()) {
+                // 2. Process 3x Portrait (64MP 3:4 / 4:3) OR normal companion neutral output
+                if (isPortrait && wantNeutral && output.jpegFrames.isNotEmpty()) {
+                    val srResult = PortraitSuperResEngine.buildSuperResRoi(
+                        jpegFrames = output.jpegFrames,
+                        sensorOrientation = output.sensorOrientation,
+                        focalPreset = activePreset,
+                        alreadyAppliedZoom = output.appliedZoomRatio
+                    )
+                    portraitFramesMerged = srResult.framesMerged
+                    portraitUsedNative64 = srResult.usedNative64Mp
+
+                    val srBitmap = srResult.srRoiBitmap
+                    val atmosThumb = Bitmap.createScaledBitmap(srBitmap, 96, 96, true)
+                    var bokehLayer: Bitmap? = null
+                    var portrait64Bmp: Bitmap? = null
+
+                    try {
+                        // Compute ML Kit continuous depth + guided-filter edge refinement on ~1280px working buffer
+                        val depthResult = depthEngine.computeDepthMap(
+                            source = srBitmap,
+                            edgeRefinementStrength = s.edgeRefinementStrength,
+                            maxWorkEdge = 1280
+                        )
+
+                        if (s.saveDepthMap) {
+                            val depthBmp = depthResult.toGrayscaleBitmap()
+                            savedDepthUri = mediaRepo.saveDepthMapPng(baseName, depthBmp)
+                            depthBmp.recycle()
+                        }
+
+                        // Creamy, stipple-free optical disc bokeh layer (zero skin smoothing, zero color shift)
+                        bokehLayer = BokehRenderer.renderBokehLayerFor64Mp(
+                            source = srBitmap,
+                            depth = depthResult,
+                            fStop = apertureVal
+                        )
+
+                        // Single-buffer memory-safe 64MP (6936x9248 portrait / 9248x6936 landscape) tile compositor
+                        val targetW = srResult.geometry.targetWidth
+                        val targetH = srResult.geometry.targetHeight
+                        try {
+                            portrait64Bmp = BokehRenderer.composite64MpPortraitTiled(
+                                sharpSource = srBitmap,
+                                bokehLayer = bokehLayer,
+                                depth = depthResult,
+                                targetWidth = targetW,
+                                targetHeight = targetH,
+                                fStop = apertureVal,
+                                onFlat64MpReady = { flat64 ->
+                                    savedUnblurredUri = mediaRepo.saveNeutralBitmap(
+                                        baseName = "${baseName}_FLAT",
+                                        bitmap = flat64,
+                                        format = s.companionFormat,
+                                        iso = output.appliedIso,
+                                        exposureTimeNs = output.appliedExposureNs,
+                                        aperture = 1.7f,
+                                        focalEquivMm = activePreset.equivMm
+                                    )
+                                }
+                            )
+                            finalW = portrait64Bmp.width
+                            finalH = portrait64Bmp.height
+
+                            savedPreviewUri = mediaRepo.saveNeutralBitmap(
+                                baseName = baseName,
+                                bitmap = portrait64Bmp,
+                                format = s.companionFormat,
+                                iso = output.appliedIso,
+                                exposureTimeNs = output.appliedExposureNs,
+                                aperture = apertureVal,
+                                focalEquivMm = activePreset.equivMm
+                            )
+                        } catch (_: OutOfMemoryError) {
+                            // Emergency OOM safeguard on constrained devices: fall back to crisp SR ROI bitmap.
+                            portrait64Bmp?.let { if (!it.isRecycled) it.recycle() }
+                            portrait64Bmp = null
+                            System.gc()
+                            savedUnblurredUri = mediaRepo.saveNeutralBitmap(
+                                baseName = "${baseName}_FLAT",
+                                bitmap = srBitmap,
+                                format = s.companionFormat,
+                                iso = output.appliedIso,
+                                exposureTimeNs = output.appliedExposureNs,
+                                aperture = 1.7f,
+                                focalEquivMm = activePreset.equivMm
+                            )
+                            val fallbackBokeh = BokehRenderer.renderProgressiveBokeh(
+                                source = srBitmap,
+                                depth = depthResult,
+                                fStop = apertureVal
+                            )
+                            finalW = fallbackBokeh.width
+                            finalH = fallbackBokeh.height
+                            savedPreviewUri = mediaRepo.saveNeutralBitmap(
+                                baseName = baseName,
+                                bitmap = fallbackBokeh,
+                                format = s.companionFormat,
+                                iso = output.appliedIso,
+                                exposureTimeNs = output.appliedExposureNs,
+                                aperture = apertureVal,
+                                focalEquivMm = activePreset.equivMm
+                            )
+                            if (fallbackBokeh !== srBitmap && !fallbackBokeh.isRecycled) fallbackBokeh.recycle()
+                        }
+
+                        extractAtmosphere(atmosThumb)
+                    } finally {
+                        if (portrait64Bmp != null && !portrait64Bmp.isRecycled) portrait64Bmp.recycle()
+                        if (bokehLayer != null && !bokehLayer.isRecycled) bokehLayer.recycle()
+                        if (!srBitmap.isRecycled) srBitmap.recycle()
+                    }
+                } else if (wantNeutral && output.jpegFrames.isNotEmpty()) {
+                    // Normal 1x Photo / Pro neutral companion pipeline — untouched
                     val decodedBitmaps = withContext(Dispatchers.Default) {
-                        val maxDecodeEdge = if (isPortrait) 2048 else if (output.usedMaxRes) 8192 else 4096
+                        val maxDecodeEdge = if (output.usedMaxRes) 8192 else 4096
                         output.jpegFrames.mapNotNull { bytes ->
                             val bmp = RawCaptureProcessor.decodeJpegToNeutralBitmap(
                                 bytes = bytes,
@@ -353,64 +472,18 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                             }
                         }
 
-                        if (isPortrait) {
-                            // Dual-save integrity: keep unblurred neutral flat copy for Before/After comparison
-                            savedUnblurredUri = mediaRepo.saveNeutralBitmap(
-                                baseName = "${baseName}_FLAT",
-                                bitmap = mergedNeutral,
-                                format = s.companionFormat,
-                                iso = output.appliedIso,
-                                exposureTimeNs = output.appliedExposureNs,
-                                aperture = 1.7f,
-                                focalEquivMm = activePreset.equivMm
-                            )
-
-                            // Compute continuous depth map + guided filter matting for hair/glasses
-                            val depthResult = depthEngine.computeDepthMap(
-                                source = mergedNeutral,
-                                edgeRefinementStrength = s.edgeRefinementStrength
-                            )
-
-                            if (s.saveDepthMap) {
-                                val depthBmp = depthResult.toGrayscaleBitmap()
-                                savedDepthUri = mediaRepo.saveDepthMapPng(baseName, depthBmp)
-                                depthBmp.recycle()
-                            }
-
-                            // Render progressive optical disc bokeh with zero skin smoothing / zero color shift
-                            val bokehBmp = BokehRenderer.renderProgressiveBokeh(
-                                source = mergedNeutral,
-                                depth = depthResult,
-                                fStop = apertureVal
-                            )
-                            finalW = bokehBmp.width
-                            finalH = bokehBmp.height
-
-                            savedPreviewUri = mediaRepo.saveNeutralBitmap(
-                                baseName = baseName,
-                                bitmap = bokehBmp,
-                                format = s.companionFormat,
-                                iso = output.appliedIso,
-                                exposureTimeNs = output.appliedExposureNs,
-                                aperture = apertureVal,
-                                focalEquivMm = activePreset.equivMm
-                            )
-                            extractAtmosphere(bokehBmp)
-                            if (bokehBmp !== mergedNeutral) bokehBmp.recycle()
-                        } else {
-                            finalW = mergedNeutral.width
-                            finalH = mergedNeutral.height
-                            savedPreviewUri = mediaRepo.saveNeutralBitmap(
-                                baseName = baseName,
-                                bitmap = mergedNeutral,
-                                format = s.companionFormat,
-                                iso = output.appliedIso,
-                                exposureTimeNs = output.appliedExposureNs,
-                                aperture = 1.7f,
-                                focalEquivMm = activePreset.equivMm
-                            )
-                            extractAtmosphere(mergedNeutral)
-                        }
+                        finalW = mergedNeutral.width
+                        finalH = mergedNeutral.height
+                        savedPreviewUri = mediaRepo.saveNeutralBitmap(
+                            baseName = baseName,
+                            bitmap = mergedNeutral,
+                            format = s.companionFormat,
+                            iso = output.appliedIso,
+                            exposureTimeNs = output.appliedExposureNs,
+                            aperture = 1.7f,
+                            focalEquivMm = activePreset.equivMm
+                        )
+                        extractAtmosphere(mergedNeutral)
 
                         decodedBitmaps.forEach { if (it !== mergedNeutral && !it.isRecycled) it.recycle() }
                         if (!mergedNeutral.isRecycled) mergedNeutral.recycle()
@@ -418,12 +491,17 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 val summary = buildString {
-                    if (isPortrait) append("3x Portrait ")
+                    if (isPortrait) {
+                        val mp = (finalW.toLong() * finalH.toLong()) / 1_000_000L
+                        append("3x Portrait ${mp}MP ")
+                        if (portraitUsedNative64) append("(Native) ")
+                        else if (portraitFramesMerged > 1) append("(${portraitFramesMerged}× SR) ")
+                    }
                     if (savedDngUri != null && savedPreviewUri != null) append("DNG + Neutral saved")
                     else if (savedDngUri != null) append("DNG saved")
                     else if (savedPreviewUri != null) append("Neutral saved")
                     else append("Capture failed")
-                    if (output.rawFrames.size > 1) append(" · 4x merged")
+                    if (!isPortrait && output.rawFrames.size > 1) append(" · 4x merged")
                 }
                 _lastCaptureToast.value = summary
 
@@ -444,7 +522,7 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                         apertureLabel = if (isPortrait) String.format("f/%.1f", apertureVal) else "f/1.7",
                         focalEquivMm = activePreset.equivMm,
                         isPortrait = isPortrait,
-                        isMaxRes = output.usedMaxRes
+                        isMaxRes = output.usedMaxRes || (finalW.toLong() * finalH.toLong() >= 48_000_000L)
                     )
                 }
             } finally {
@@ -551,7 +629,8 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
             prioritize64Mp = s.prioritize64Mp,
             showHistogram = s.showHistogram,
             showZebra = s.showHighlightZebra,
-            showFocusPeaking = s.showFocusPeaking
+            showFocusPeaking = s.showFocusPeaking,
+            captureMode = _captureMode.value
         )
     }
 

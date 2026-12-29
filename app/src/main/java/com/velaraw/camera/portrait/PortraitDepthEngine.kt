@@ -47,10 +47,11 @@ class PortraitDepthEngine {
 
     suspend fun computeDepthMap(
         source: Bitmap,
-        edgeRefinementStrength: Float
+        edgeRefinementStrength: Float,
+        maxWorkEdge: Int = 640
     ): DepthResult = withContext(Dispatchers.Default) {
-        val maxWorkEdge = 640
-        val scale = (maxWorkEdge.toFloat() / maxOf(source.width, source.height)).coerceAtMost(1f)
+        val safeEdge = maxWorkEdge.coerceIn(320, 1440)
+        val scale = (safeEdge.toFloat() / maxOf(source.width, source.height)).coerceAtMost(1f)
         val w = (source.width * scale).toInt().coerceAtLeast(64)
         val h = (source.height * scale).toInt().coerceAtLeast(64)
         val workBitmap = if (scale < 0.99f) {
