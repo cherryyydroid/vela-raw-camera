@@ -596,7 +596,9 @@ class VelaCameraEngine(private val context: Context) {
                         if (latestCaptureResult == null) {
                             latestCaptureResult = result
                         }
-                        pendingFirstResultDone?.complete(result)
+                        if (pendingDngImage != null && ts != null && ts == pendingDngTimestamp) {
+                            pendingFirstResultDone?.complete(result)
+                        }
                     }
                 }
 
@@ -631,14 +633,14 @@ class VelaCameraEngine(private val context: Context) {
                 jpegDone.await()
             }
 
-            // Wait briefly for frame 0 TotalCaptureResult if its Image buffer arrived ahead of metadata.
+            // Wait briefly for frame 0's EXACT timestamp-matched TotalCaptureResult from onCaptureCompleted.
             val dngImgCheck: Image?
             val dngTsCheck: Long
             synchronized(captureLock) {
                 dngImgCheck = pendingDngImage
                 dngTsCheck = pendingDngTimestamp
             }
-            if (dngImgCheck != null && pendingCaptureResults[dngTsCheck] == null && latestCaptureResult == null) {
+            if (dngImgCheck != null && pendingCaptureResults[dngTsCheck] == null) {
                 withTimeoutOrNull(1500L) {
                     firstResultDone.await()
                 }

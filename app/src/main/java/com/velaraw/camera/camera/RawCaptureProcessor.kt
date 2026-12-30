@@ -30,11 +30,24 @@ object RawCaptureProcessor {
         val planeBuf = rawImage.planes.getOrNull(0)?.buffer
             ?: throw IllegalStateException("RAW_SENSOR Image has no plane 0 buffer")
         planeBuf.rewind()
-        DngCreator(characteristics, captureResult).use { creator ->
-            creator.setOrientation(toExifOrientation(orientationDegrees))
-            creator.setDescription("Vela Raw — Cinema-Flat Linear DNG")
-            creator.writeImage(outputStream, rawImage)
-            outputStream.flush()
+        try {
+            DngCreator(characteristics, captureResult).use { creator ->
+                creator.setOrientation(toExifOrientation(orientationDegrees))
+                creator.setDescription("Vela Raw — Cinema-Flat Linear DNG")
+                creator.writeImage(outputStream, rawImage)
+                outputStream.flush()
+            }
+        } catch (_: IllegalArgumentException) {
+            // Device HAL omitted DngCreator-required tags (e.g., CalibrationIlluminant1 0xc65a):
+            // write a spec-compliant untouched 16-bit linear DNG 1.4 TIFF instead.
+            planeBuf.rewind()
+            DngFallbackWriter.writeFromRawImage(
+                characteristics = characteristics,
+                captureResult = captureResult,
+                rawImage = rawImage,
+                orientationDegrees = orientationDegrees,
+                outputStream = outputStream
+            )
         }
     }
 
@@ -47,11 +60,26 @@ object RawCaptureProcessor {
         outputStream: OutputStream
     ) {
         mergedBuffer.rewind()
-        DngCreator(characteristics, captureResult).use { creator ->
-            creator.setOrientation(toExifOrientation(orientationDegrees))
-            creator.setDescription("Vela Raw — 4-Frame CFA-Safe Linear DNG")
-            creator.writeByteBuffer(outputStream, size, mergedBuffer, 0L)
-            outputStream.flush()
+        try {
+            DngCreator(characteristics, captureResult).use { creator ->
+                creator.setOrientation(toExifOrientation(orientationDegrees))
+                creator.setDescription("Vela Raw — 4-Frame CFA-Safe Linear DNG")
+                creator.writeByteBuffer(outputStream, size, mergedBuffer, 0L)
+                outputStream.flush()
+            }
+        } catch (_: IllegalArgumentException) {
+            mergedBuffer.rewind()
+            DngFallbackWriter.writeFromByteBuffer(
+                characteristics = characteristics,
+                captureResult = captureResult,
+                rawBuffer = mergedBuffer,
+                width = size.width,
+                height = size.height,
+                rowStrideBytes = size.width * 2,
+                pixelStrideBytes = 2,
+                orientationDegrees = orientationDegrees,
+                outputStream = outputStream
+            )
         }
     }
 

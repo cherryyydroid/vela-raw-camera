@@ -189,4 +189,67 @@ class BayerSuperResEngineTest {
         assertEquals(411, paddedSlice[0].toInt() and 0xFFFF)
         assertEquals(911, paddedSlice[(h - 1734 - 1) * w + (w - 1)].toInt() and 0xFFFF)
     }
+
+    @Test
+    fun portraitRoiFirst_preservesCfaAlignment_andProducesFullTargetResolution() {
+        val srcW = 4624
+        val srcH = 3468
+
+        // 1x stays full frame
+        val roi1x = BayerSuperResEngine.computeBayerAlignedRoi(srcW, srcH, 1.0f)
+        assertEquals(BayerSuperResEngine.BayerRoi(0, 0, srcW, srcH), roi1x)
+
+        // 2x and 3x ROIs have strictly even x0, y0, width, height to preserve 2×2 CFA phase
+        val roi2x = BayerSuperResEngine.computeBayerAlignedRoi(srcW, srcH, 2.0f)
+        assertEquals(0, roi2x.x0 and 1)
+        assertEquals(0, roi2x.y0 and 1)
+        assertEquals(0, roi2x.width and 1)
+        assertEquals(0, roi2x.height and 1)
+        assertEquals(2312, roi2x.width)
+        assertEquals(1734, roi2x.height)
+
+        val roi3x = BayerSuperResEngine.computeBayerAlignedRoi(srcW, srcH, 3.0f)
+        assertEquals(0, roi3x.x0 and 1)
+        assertEquals(0, roi3x.y0 and 1)
+        assertEquals(0, roi3x.width and 1)
+        assertEquals(0, roi3x.height and 1)
+        assertEquals(1540, roi3x.width)
+        assertEquals(1156, roi3x.height)
+
+        // Verify expected upright portrait output sizes (NEVER cropped down to 1414 x 1885!)
+        assertEquals(3468 to 4624, BayerSuperResEngine.computeExpectedOutputSize(srcW, srcH, OutputResolution.NATIVE_16MP, 90))
+        assertEquals(4242 to 5656, BayerSuperResEngine.computeExpectedOutputSize(srcW, srcH, OutputResolution.SUPER_RES_24MP, 90))
+        assertEquals(4896 to 6528, BayerSuperResEngine.computeExpectedOutputSize(srcW, srcH, OutputResolution.ULTRA_SR_32MP, 90))
+
+        // Verify Lanczos-2 positive kernel stays non-negative (zero ringing lobes)
+        assertEquals(1.0f, BayerSuperResEngine.lanczos2PositiveWeight(0f), 1e-5f)
+        assertEquals(0.0f, BayerSuperResEngine.lanczos2PositiveWeight(2.0f), 1e-5f)
+        for (step in 0..25) {
+            val d = step * 0.1f
+            assertTrue(BayerSuperResEngine.lanczos2PositiveWeight(d) >= 0f)
+        }
+
+        // Verify copyRawRegionToShortArray reads exact 3x ROI pixels from a padded 4624x3468 plane
+        val paddedStride = srcW * 2 + 32
+        val buf = ByteBuffer.allocateDirect(paddedStride * srcH).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putShort((roi3x.y0.toLong() * paddedStride + roi3x.x0.toLong() * 2L).toInt(), 555.toShort())
+        val endX = roi3x.x0 + roi3x.width - 1
+        val endY = roi3x.y0 + roi3x.height - 1
+        buf.putShort((endY.toLong() * paddedStride + endX.toLong() * 2L).toInt(), 777.toShort())
+
+        val roiPixels = BayerSuperResEngine.copyRawRegionToShortArray(
+            buffer = buf,
+            fullWidth = srcW,
+            fullHeight = srcH,
+            rowStrideBytes = paddedStride,
+            pixelStrideBytes = 2,
+            startX = roi3x.x0,
+            startY = roi3x.y0,
+            regionWidth = roi3x.width,
+            regionHeight = roi3x.height
+        )
+        assertEquals(roi3x.width * roi3x.height, roiPixels.size)
+        assertEquals(555, roiPixels[0].toInt() and 0xFFFF)
+        assertEquals(777, roiPixels[roiPixels.size - 1].toInt() and 0xFFFF)
+    }
 }

@@ -667,8 +667,12 @@ object BokehRenderer {
 
         val sharpW = sharpSource.width
         val sharpH = sharpSource.height
-        val sharpPx = IntArray(sharpW * sharpH)
-        sharpSource.getPixels(sharpPx, 0, sharpW, 0, 0, sharpW, sharpH)
+        val exactMatch = sharpW == targetWidth && sharpH == targetHeight
+        val sharpPx: IntArray? = if (exactMatch) null else {
+            IntArray(sharpW * sharpH).also {
+                sharpSource.getPixels(it, 0, sharpW, 0, 0, sharpW, sharpH)
+            }
+        }
 
         val bokehW = bokehLayer.width
         val bokehH = bokehLayer.height
@@ -679,20 +683,32 @@ object BokehRenderer {
 
         val stripHeight = 256
         val stripBuf = IntArray(targetWidth * stripHeight)
+        val sharpStripBuf = if (exactMatch) IntArray(targetWidth * stripHeight) else null
 
-        // Optional Pass 1: Write crisp 64MP unblurred neutral _FLAT straight from the single buffer.
+        // Optional Pass 1: Write crisp unblurred neutral _FLAT straight from source strips.
         if (onFlat64MpReady != null) {
             var y0 = 0
             while (y0 < targetHeight) {
                 val rows = minOf(stripHeight, targetHeight - y0)
-                fillSharpStrip(sharpPx, sharpW, sharpH, targetWidth, targetHeight, y0, rows, stripBuf, blackLut)
-                output.setPixels(stripBuf, 0, targetWidth, 0, y0, targetWidth, rows)
+                if (sharpStripBuf != null) {
+                    sharpSource.getPixels(sharpStripBuf, 0, targetWidth, 0, y0, targetWidth, rows)
+                    if (blackLut != null) {
+                        val total = rows * targetWidth
+                        for (i in 0 until total) stripBuf[i] = applyNeutralLut(sharpStripBuf[i], blackLut)
+                        output.setPixels(stripBuf, 0, targetWidth, 0, y0, targetWidth, rows)
+                    } else {
+                        output.setPixels(sharpStripBuf, 0, targetWidth, 0, y0, targetWidth, rows)
+                    }
+                } else {
+                    fillSharpStrip(sharpPx!!, sharpW, sharpH, targetWidth, targetHeight, y0, rows, stripBuf, blackLut)
+                    output.setPixels(stripBuf, 0, targetWidth, 0, y0, targetWidth, rows)
+                }
                 y0 += rows
             }
             onFlat64MpReady(output)
         }
 
-        // Pass 2: Composite crisp 64MP Level-0 subject over the smooth multi-layer optical DoF render.
+        // Pass 2: Composite crisp Level-0 subject over the smooth multi-layer optical DoF render.
         val guideMap = if (hasHybridCoc) depth.cocMap else depth.depthMap
         val dW = depth.width
         val dH = depth.height
@@ -707,6 +723,9 @@ object BokehRenderer {
         var y0 = 0
         while (y0 < targetHeight) {
             val rows = minOf(stripHeight, targetHeight - y0)
+            if (sharpStripBuf != null) {
+                sharpSource.getPixels(sharpStripBuf, 0, targetWidth, 0, y0, targetWidth, rows)
+            }
 
             for (ly in 0 until rows) {
                 val gy = y0 + ly
@@ -725,16 +744,20 @@ object BokehRenderer {
                         raw * raw * (3f - 2f * raw)
                     }
 
-                    // Keep full 64MP sharpness at CoC <= 0.015; transition seamlessly into multi-layer
+                    // Keep full sharpness at CoC <= 0.015; transition seamlessly into multi-layer
                     // bokehLayer over [0.015..0.14] with zero double-attenuation beyond 0.14.
                     val t = ((coc - 0.015f) / 0.125f).coerceIn(0f, 1f)
                     val blend = t * t * (3f - 2f * t)
 
                     val rawOut = when {
-                        blend <= 0.01f -> sampleRgbBilinear(sharpPx, sharpW, sharpH, gx * sharpXScale, sy)
+                        blend <= 0.01f -> {
+                            if (sharpStripBuf != null) sharpStripBuf[rowOut + gx]
+                            else sampleRgbBilinear(sharpPx!!, sharpW, sharpH, gx * sharpXScale, sy)
+                        }
                         blend >= 0.99f -> sampleRgbBilinear(bokehPx, bokehW, bokehH, gx * bokehXScale, by)
                         else -> {
-                            val fg = sampleRgbBilinear(sharpPx, sharpW, sharpH, gx * sharpXScale, sy)
+                            val fg = if (sharpStripBuf != null) sharpStripBuf[rowOut + gx]
+                            else sampleRgbBilinear(sharpPx!!, sharpW, sharpH, gx * sharpXScale, sy)
                             val bg = sampleRgbBilinear(bokehPx, bokehW, bokehH, gx * bokehXScale, by)
                             val inv = 1f - blend
                             val r = (((fg shr 16) and 0xFF) * inv + ((bg shr 16) and 0xFF) * blend + 0.5f).toInt().coerceIn(0, 255)

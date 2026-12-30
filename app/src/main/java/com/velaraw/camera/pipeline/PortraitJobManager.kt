@@ -438,7 +438,13 @@ class PortraitJobManager(
             // -----------------------------------------------------------------------
             var header = if (mergedFile.exists()) BayerSuperResEngine.readCheckpointHeader(mergedFile) else null
             if (header == null) {
-                onProgress("Merging ${rec.outputResolution.shortLabel} Bayer super-resolution...")
+                onProgress(
+                    if (rec.isPortrait && rec.focalPreset.multiplier > 1.02f) {
+                        "Merging ${rec.focalPreset.label} ROI RAW → ${rec.outputResolution.shortLabel}..."
+                    } else {
+                        "Merging ${rec.outputResolution.shortLabel} Bayer super-resolution..."
+                    }
+                )
                 val meta = readRawMetadataJson(File(spoolDir, "raw_meta.json"))
                     ?: throw IllegalStateException("Missing RAW metadata for MFSR")
                 val rawFiles = withContext(Dispatchers.IO) {
@@ -456,17 +462,27 @@ class PortraitJobManager(
                     outputResolution = rec.outputResolution,
                     rotationDegrees = rec.captureRotationDegrees,
                     checkpointFile = mergedFile,
-                    isBacklitScene = rec.isBacklitScene
+                    isBacklitScene = rec.isBacklitScene,
+                    roiCropMultiplier = if (rec.isPortrait) rec.focalPreset.multiplier else 1.0f
                 )
                 header = outcome.header
             }
 
+            val roiInfo = if (rec.isPortrait && rec.focalPreset.multiplier > 1.02f) {
+                val roi = BayerSuperResEngine.computeBayerAlignedRoi(
+                    header.sourceWidth,
+                    header.sourceHeight,
+                    rec.focalPreset.multiplier
+                )
+                " (${rec.focalPreset.label} ROI ${roi.width}×${roi.height} → ${header.width}×${header.height})"
+            } else ""
             val srcLabel = String.format(
                 Locale.US,
-                "%.1fMP RAW_SENSOR %dx%d",
+                "%.1fMP RAW_SENSOR %dx%d%s",
                 (header.sourceWidth.toLong() * header.sourceHeight.toLong()) / 1_000_000.0,
                 header.sourceWidth,
-                header.sourceHeight
+                header.sourceHeight,
+                roiInfo
             )
 
             // Non-portrait Photo mode: save full 16MP/24MP/32MP neutral companion JPEG directly!
@@ -522,9 +538,10 @@ class PortraitJobManager(
             }
 
             // -----------------------------------------------------------------------
-            // PORTRAIT MODE: crop 2x / 3x from full MFSR canvas BEFORE depth & bokeh
+            // PORTRAIT MODE: ROI crop already occurred BEFORE Bayer MFSR, so the
+            // checkpoint IS the full-resolution 16MP / 24MP / 32MP portrait canvas!
             // -----------------------------------------------------------------------
-            val cropRect = BayerSuperResEngine.computeFocalCropRect(header.width, header.height, rec.focalPreset)
+            val cropRect = android.graphics.Rect(0, 0, header.width, header.height)
             val tapFocus = if (rec.tapFocusNormX != null && rec.tapFocusNormY != null) {
                 rec.tapFocusNormX to rec.tapFocusNormY
             } else null
