@@ -66,6 +66,21 @@ enum class AppThemeMode(val label: String) {
 }
 
 /**
+ * Selectable full-sensor output resolution backed by 16MP RAW_SENSOR Sabre-style Bayer MFSR.
+ */
+enum class OutputResolution(
+    val label: String,
+    val shortLabel: String,
+    val longEdge: Int,
+    val shortEdge: Int,
+    val targetMp: Int
+) {
+    NATIVE_16MP("16MP Native", "16MP", 4624, 3468, 16),
+    SUPER_RES_24MP("24MP Super-Res (Default)", "24MP", 5656, 4242, 24),
+    ULTRA_SR_32MP("32MP Ultra Super-Res", "32MP", 6528, 4896, 32)
+}
+
+/**
  * Real-time customizable Clear Chem Liquid Glass settings.
  */
 data class ClearChemConfig(
@@ -85,6 +100,7 @@ data class ClearChemConfig(
  */
 data class VelaSettings(
     val prioritize64Mp: Boolean = true,
+    val outputResolution: OutputResolution = OutputResolution.SUPER_RES_24MP,
     val dualSaveRawAndNeutral: Boolean = true,
     val multiFrameDetailMerge: Boolean = true,
     val shutterFloor: ShutterFloor = ShutterFloor.FLOOR_1_20,
@@ -158,13 +174,13 @@ data class LiveTelemetry(
 }
 
 /**
- * Honest sensor/output resolution classification — never mislabels upscaled 16MP as native 64MP.
+ * Honest sensor/output resolution classification — never mislabels upscaled output as native.
  */
 enum class ResolutionClass(val badge: String) {
     NATIVE_64MP("Native 64MP"),
-    NATIVE_16MP_BINNED("Native 16MP Binned"),
-    RECONSTRUCTED_SR("Reconstructed SR"),
-    UPSCALED_FROM_16MP("Upscaled 16MP")
+    NATIVE_16MP_BINNED("Native 16MP RAW"),
+    RECONSTRUCTED_SR("Bayer MFSR"),
+    UPSCALED_FROM_16MP("Single-Frame 16MP")
 }
 
 /**
@@ -197,11 +213,13 @@ data class RenderStageTimings(
     val encodeAndSaveMs: Long = 0L,
     val totalFinalMs: Long = 0L,
     val thermalStatusLabel: String = "Nominal",
-    val depthBackendLabel: String = "Unknown"
+    val depthBackendLabel: String = "Unknown",
+    val framesMerged: Int = 0,
+    val framesRejected: Int = 0
 )
 
 /**
- * Scene luminance distribution computed from the live YUV stream for intelligent AE.
+ * Scene luminance distribution computed from the live YUV stream for backlit face-weighted AE.
  */
 data class SceneLuminanceStats(
     val p05: Float = 0.08f,
@@ -210,7 +228,11 @@ data class SceneLuminanceStats(
     val p99: Float = 0.94f,
     val specularFraction: Float = 0f,
     val clippingFraction: Float = 0f,
-    val shadowNoiseRisk: Boolean = false
+    val shadowNoiseRisk: Boolean = false,
+    val nonSkyClippingFraction: Float = 0f,
+    val skyP90: Float = 0.72f,
+    val subjectMidtoneP50: Float = 0.45f,
+    val hasFaceLock: Boolean = false
 )
 
 /**

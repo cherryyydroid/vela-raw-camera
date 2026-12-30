@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -44,7 +45,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 import coil.compose.AsyncImage
 import com.velaraw.camera.VelaRawApp
 import com.velaraw.camera.data.ApertureStops
@@ -82,11 +85,19 @@ fun GalleryPreviewScreen(
     onOpenDiagnosticLab: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
+    val view = LocalView.current
     val mediaRepo = remember { (context.applicationContext as VelaRawApp).mediaStoreRepository }
     val colors = LocalVelaColors.current
     val typo = LocalVelaType.current
     val clearChem = LocalClearChem.current
     val scope = rememberCoroutineScope()
+
+    SideEffect {
+        val window = (view.context as? android.app.Activity)?.window
+        if (window != null) {
+            WindowCompat.getInsetsController(window, view).isAppearanceLightStatusBars = !colors.isDark
+        }
+    }
 
     var showUnblurred by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }

@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -37,8 +38,10 @@ import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 import com.velaraw.camera.data.ApertureStops
 import com.velaraw.camera.data.SensorDiagnostics
 import com.velaraw.camera.diagnostic.PortraitDiagnosticLab
@@ -72,6 +75,14 @@ fun DiagnosticLabScreen(
     val typo = LocalVelaType.current
     val clearChem = LocalClearChem.current
     val snapshot by PortraitDiagnosticLab.latest.collectAsState()
+    val view = LocalView.current
+
+    SideEffect {
+        val window = (view.context as? android.app.Activity)?.window
+        if (window != null) {
+            WindowCompat.getInsetsController(window, view).isAppearanceLightStatusBars = !colors.isDark
+        }
+    }
 
     var selectedView by remember { mutableStateOf(LayerView.FINAL_BOKEH) }
     var compareLegacyAb by remember { mutableStateOf(false) }
@@ -307,7 +318,10 @@ fun DiagnosticLabScreen(
                     LabRow("Classification", snap.resolutionClass.badge)
                     LabRow("Source Stream", snap.sourceResolutionLabel)
                     LabRow("Output Canvas", snap.outputResolutionLabel)
-                    LabRow("Frames Merged", "${snap.framesMerged}×")
+                    LabRow(
+                        "Frames Merged / Rejected",
+                        "${snap.timings.framesMerged.coerceAtLeast(snap.framesMerged)} merged / ${snap.timings.framesRejected} rejected"
+                    )
                     if (snap.fallbackReason != null) {
                         LabRow("SR Fallback", snap.fallbackReason)
                     }

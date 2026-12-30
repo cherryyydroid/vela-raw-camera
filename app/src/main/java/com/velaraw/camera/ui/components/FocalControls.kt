@@ -78,6 +78,7 @@ fun FocalAndApertureControls(
 
         FocalGlassCapsule(
             selectedPreset = selectedPreset,
+            isPortraitMode = isPortraitMode,
             onSelectPreset = onSelectPreset
         )
     }
@@ -86,12 +87,16 @@ fun FocalAndApertureControls(
 @Composable
 private fun FocalGlassCapsule(
     selectedPreset: FocalPreset,
+    isPortraitMode: Boolean,
     onSelectPreset: (FocalPreset) -> Unit
 ) {
     val typo = LocalVelaType.current
     val clearChem = LocalClearChem.current
     val haptic = LocalHapticFeedback.current
-    val presets = remember { listOf(FocalPreset.WIDE_1X, FocalPreset.STANDARD_2X, FocalPreset.PORTRAIT_3X) }
+    val presets = remember(isPortraitMode) {
+        if (isPortraitMode) listOf(FocalPreset.STANDARD_2X, FocalPreset.PORTRAIT_3X)
+        else listOf(FocalPreset.WIDE_1X, FocalPreset.STANDARD_2X, FocalPreset.PORTRAIT_3X)
+    }
     val selectedIndex = presets.indexOf(selectedPreset).coerceAtLeast(0)
     val pillWidth = 54.dp
     val indicatorOffset by animateDpAsState(

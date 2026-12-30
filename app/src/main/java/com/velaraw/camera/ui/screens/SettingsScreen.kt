@@ -22,19 +22,23 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 import com.velaraw.camera.camera.CameraCapabilities
 import com.velaraw.camera.data.ApertureStops
 import com.velaraw.camera.data.AppThemeMode
 import com.velaraw.camera.data.AspectRatioMode
 import com.velaraw.camera.data.ClearChemConfig
 import com.velaraw.camera.data.CompanionFormat
+import com.velaraw.camera.data.OutputResolution
 import com.velaraw.camera.data.SensorDiagnostics
 import com.velaraw.camera.data.ShutterFloor
 import com.velaraw.camera.data.VelaSettings
@@ -76,6 +80,14 @@ fun SettingsScreen(
     val typo = LocalVelaType.current
     val clearChem = LocalClearChem.current
     val scrollState = rememberScrollState()
+    val view = LocalView.current
+
+    SideEffect {
+        val window = (view.context as? android.app.Activity)?.window
+        if (window != null) {
+            WindowCompat.getInsetsController(window, view).isAppearanceLightStatusBars = !colors.isDark
+        }
+    }
 
     Box(modifier = modifier.fillMaxSize()) {
         DynamicAtmosphereBackground(sourceBitmap = atmosphereBitmap)
@@ -129,6 +141,18 @@ fun SettingsScreen(
             // ------------------------------------------------------------------
             SettingsSectionHeader("CAMERA & RAW ENGINE")
             SettingsCard {
+                SettingsPillSelectorRow(
+                    icon = VelaIcons.RawSensor,
+                    iconBg = Color(0xFF0A84FF),
+                    title = "Output Resolution (Bayer MFSR)",
+                    subtitle = "16MP native RAW burst merged via Sabre-style pre-demosaic drizzle before crop",
+                    options = OutputResolution.entries.map { it.shortLabel },
+                    selectedIndex = OutputResolution.entries.indexOf(settings.outputResolution),
+                    onSelect = { idx ->
+                        onUpdateSettings { s -> s.copy(outputResolution = OutputResolution.entries[idx]) }
+                    }
+                )
+                SettingsDivider()
                 SettingsToggleRow(
                     icon = VelaIcons.RawSensor,
                     iconBg = Color(0xFF2B7FFF),
@@ -151,7 +175,7 @@ fun SettingsScreen(
                     icon = VelaIcons.SparkGlass,
                     iconBg = Color(0xFF5856D6),
                     title = "Multi-Frame Detail Merge",
-                    subtitle = "4-frame Bayer-safe burst alignment to maximize SNR and true micro-detail",
+                    subtitle = "6–8 frame RAW_SENSOR burst with Huber/Wiener motion rejection",
                     checked = settings.multiFrameDetailMerge,
                     onCheckedChange = { onUpdateSettings { s -> s.copy(multiFrameDetailMerge = it) } }
                 )

@@ -34,6 +34,9 @@ class SettingsRepository(context: Context) {
 
         return VelaSettings(
             prioritize64Mp = prefs.getBoolean(KEY_PRIORITIZE_64MP, true),
+            outputResolution = prefs.getString(KEY_OUTPUT_RESOLUTION, OutputResolution.SUPER_RES_24MP.name)
+                ?.let { runCatching { OutputResolution.valueOf(it) }.getOrNull() }
+                ?: OutputResolution.SUPER_RES_24MP,
             dualSaveRawAndNeutral = prefs.getBoolean(KEY_DUAL_SAVE, true),
             multiFrameDetailMerge = prefs.getBoolean(KEY_MULTI_FRAME, true),
             shutterFloor = prefs.getString(KEY_SHUTTER_FLOOR, ShutterFloor.FLOOR_1_20.name)
@@ -73,6 +76,7 @@ class SettingsRepository(context: Context) {
     private fun persist(s: VelaSettings) {
         prefs.edit().apply {
             putBoolean(KEY_PRIORITIZE_64MP, s.prioritize64Mp)
+            putString(KEY_OUTPUT_RESOLUTION, s.outputResolution.name)
             putBoolean(KEY_DUAL_SAVE, s.dualSaveRawAndNeutral)
             putBoolean(KEY_MULTI_FRAME, s.multiFrameDetailMerge)
             putString(KEY_SHUTTER_FLOOR, s.shutterFloor.name)
@@ -101,6 +105,7 @@ class SettingsRepository(context: Context) {
 
     companion object {
         private const val KEY_PRIORITIZE_64MP = "prioritize_64mp"
+        private const val KEY_OUTPUT_RESOLUTION = "output_resolution"
         private const val KEY_DUAL_SAVE = "dual_save"
         private const val KEY_MULTI_FRAME = "multi_frame"
         private const val KEY_SHUTTER_FLOOR = "shutter_floor"

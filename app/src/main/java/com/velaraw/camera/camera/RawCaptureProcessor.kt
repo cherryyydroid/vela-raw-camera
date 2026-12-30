@@ -104,9 +104,6 @@ object RawCaptureProcessor {
         val matrix = Matrix()
         var needsTransform = true
         when (exifOrientation) {
-            androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
-            androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
-            androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
             androidx.exifinterface.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
             androidx.exifinterface.media.ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
             androidx.exifinterface.media.ExifInterface.ORIENTATION_TRANSPOSE -> {
@@ -117,16 +114,15 @@ object RawCaptureProcessor {
                 matrix.postRotate(270f)
                 matrix.postScale(-1f, 1f)
             }
-            androidx.exifinterface.media.ExifInterface.ORIENTATION_UNDEFINED -> {
-                // Only apply expected rotation when raw pixels are still unrotated landscape for a 90/270 capture.
-                val normExp = ((expectedRotationDegrees % 360) + 360) % 360
-                if (rawW > rawH && (normExp == 90 || normExp == 270)) {
-                    matrix.postRotate(normExp.toFloat())
-                } else {
-                    needsTransform = false
-                }
+            else -> {
+                val deg = CameraOrientation.resolveFallbackJpegRotation(
+                    exifOrientation = exifOrientation,
+                    expectedSpecRotationDegrees = expectedRotationDegrees,
+                    rawWidth = rawW,
+                    rawHeight = rawH
+                )
+                if (deg != 0) matrix.postRotate(deg.toFloat()) else needsTransform = false
             }
-            else -> needsTransform = false // ORIENTATION_NORMAL: HAL already rotated pixels physically.
         }
 
         if (!needsTransform) return rawBmp
@@ -150,7 +146,7 @@ object RawCaptureProcessor {
 
     /**
      * Applies exact center-crop framing for 1x (26mm), 2x (52mm), or 3x (78mm) when the HAL
-     * did not already bake the crop region into the delivered stream (common on max-res 64MP reads).
+     * did not already bake the crop region into the delivered stream.
      */
     fun centerCropForFocal(bitmap: Bitmap, preset: FocalPreset, alreadyAppliedZoom: Float): Bitmap {
         val neededRatio = (preset.multiplier / alreadyAppliedZoom.coerceAtLeast(1f)).coerceAtLeast(1f)
@@ -164,12 +160,5 @@ object RawCaptureProcessor {
         return Bitmap.createBitmap(bitmap, left, top, cropW, cropH)
     }
 
-    fun toExifOrientation(degrees: Int): Int {
-        return when (((degrees % 360) + 360) % 360) {
-            90 -> ExifInterface.ORIENTATION_ROTATE_90
-            180 -> ExifInterface.ORIENTATION_ROTATE_180
-            270 -> ExifInterface.ORIENTATION_ROTATE_270
-            else -> ExifInterface.ORIENTATION_NORMAL
-        }
-    }
+    fun toExifOrientation(degrees: Int): Int = CameraOrientation.toExifOrientation(degrees)
 }

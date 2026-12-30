@@ -29,21 +29,11 @@ object FocusCoordinateMapper {
         val zoomedLeft = activeArray.left + (activeArray.width() - zoomedW) / 2
         val zoomedTop = activeArray.top + (activeArray.height() - zoomedH) / 2
 
-        val ux = normX.coerceIn(0.05f, 0.95f)
-        val uy = normY.coerceIn(0.05f, 0.95f)
-
-        val sensorNormX = when (sensorOrientation) {
-            90 -> uy
-            270 -> 1f - uy
-            180 -> 1f - ux
-            else -> ux
-        }
-        val sensorNormY = when (sensorOrientation) {
-            90 -> 1f - ux
-            270 -> ux
-            180 -> 1f - uy
-            else -> uy
-        }
+        val (sensorNormX, sensorNormY) = CameraOrientation.viewfinderNormToSensorNorm(
+            normX = normX,
+            normY = normY,
+            sensorOrientation = sensorOrientation
+        )
 
         val boxSize = (minOf(zoomedW, zoomedH) * rectFraction).toInt().coerceAtLeast(64)
         val cx = (zoomedLeft + sensorNormX * zoomedW).toInt()

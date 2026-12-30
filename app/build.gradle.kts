@@ -96,4 +96,10 @@ dependencies {
     // On-device Portrait Subject Segmentation + Offline Monocular Depth (Depth Anything V2 Small Q8)
     implementation(libs.mlkit.subject.segmentation)
     implementation(libs.onnxruntime.android)
+
+    // Android 14 Foreground WorkManager for crash/process-resilient MFSR & portrait rendering
+    implementation(libs.androidx.work.runtime.ktx)
+
+    // JVM Unit Tests
+    testImplementation(libs.junit)
 }

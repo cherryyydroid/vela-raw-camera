@@ -19,6 +19,7 @@ data class CameraProfile(
     val cameraId: String,
     val characteristics: CameraCharacteristics,
     val sensorOrientation: Int,
+    val lensFacing: Int,
     val activeArrayDefault: Rect,
     val activeArrayMaxRes: Rect?,
     val rawSizeDefault: Size?,
@@ -89,7 +90,7 @@ object CameraCapabilities {
         )
 
         val activeArrayDefault = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
-            ?: Rect(0, 0, jpegSizeDefault?.width ?: 4000, jpegSizeDefault?.height ?: 3000)
+            ?: Rect(0, 0, rawSizeDefault?.width ?: jpegSizeDefault?.width ?: 4624, rawSizeDefault?.height ?: jpegSizeDefault?.height ?: 3468)
 
         val activeArrayMaxRes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE_MAXIMUM_RESOLUTION)
@@ -128,6 +129,7 @@ object CameraCapabilities {
 
         val supportsFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
         val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val lensFacing = chars.get(CameraCharacteristics.LENS_FACING) ?: CameraCharacteristics.LENS_FACING_BACK
 
         val hwLevel = when (chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
             CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3 (Full RAW+)"
@@ -143,14 +145,17 @@ object CameraCapabilities {
             ?.maxByOrNull { it.width.toLong() * it.height.toLong() }
         val focalList = focalLengths?.toList() ?: emptyList()
 
-        // 3x Portrait dedicated probe: enforce strict 4:3 ratio (never 9:16 / 2160x3840) and
-        // inspect all back-facing logical + physical camera IDs and stream maps for native 64MP (9248x6936).
+        // Prefer full native RAW_SENSOR (16.0MP 4624x3468) over capped 8MP YUV/JPEG streams.
         val portraitProbe = probePortrait4x3Stream(manager, chosenId, chars, backIds)
         val hasNative64 = portraitProbe.native64MpSize != null
         val portraitClassLabel = when {
+            supportsRaw && rawSizeMaxRes != null && isNative64MpClass(rawSizeMaxRes) ->
+                "${formatMegapixels(rawSizeMaxRes)} RAW_SENSOR"
+            supportsRaw && rawSizeDefault != null ->
+                "${formatMegapixels(rawSizeDefault)} RAW_SENSOR"
             hasNative64 -> "Native 64MP (${formatMegapixels(portraitProbe.native64MpSize)})"
             portraitProbe.bestDefault4x3 != null ->
-                "Native 16MP-class Binned (${formatMegapixels(portraitProbe.bestDefault4x3)})"
+                "Fallback JPEG ${formatMegapixels(portraitProbe.bestDefault4x3)}"
             else -> "Default Stream Fallback"
         }
 
@@ -191,6 +196,7 @@ object CameraCapabilities {
             cameraId = chosenId,
             characteristics = chars,
             sensorOrientation = sensorOrientation,
+            lensFacing = lensFacing,
             activeArrayDefault = activeArrayDefault,
             activeArrayMaxRes = activeArrayMaxRes,
             rawSizeDefault = rawSizeDefault,

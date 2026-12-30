@@ -27,7 +27,13 @@ class GravityOrientationTracker(context: Context) : SensorEventListener {
         val deviceOrientationDegrees: Int,
         val captureRotationDegrees: Int,
         val usedFallbackFlatHold: Boolean,
-        val sensorSourceLabel: String
+        val sensorSourceLabel: String,
+        val surfaceRotation: Int = android.view.Surface.ROTATION_0,
+        val orientationSpec: CameraOrientation.OrientationSpec = CameraOrientation.compute(
+            sensorOrientation = 90,
+            lensFacing = android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK,
+            surfaceRotation = android.view.Surface.ROTATION_0
+        )
     )
 
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
@@ -68,28 +74,23 @@ class GravityOrientationTracker(context: Context) : SensorEventListener {
     }
 
     /**
-     * Atomically locks the latest stable gravity orientation for a single capture request.
-     *
-     * Uses Android Camera2 exact back/front rotation formulas:
-     * - Back camera:  `(sensorOrientation + deviceOrientationDegrees) % 360`
-     * - Front camera: `(sensorOrientation - deviceOrientationDegrees + 360) % 360`
-     * where `deviceOrientationDegrees` follows `OrientationEventListener` CW degrees:
-     * - Upright portrait (top up):       0°   (gx ≈  0,    gy ≈ +9.8)
-     * - Landscape top-right (CW 90°):   90°   (gx ≈ -9.8,  gy ≈  0)
-     * - Reverse portrait (upside down): 180°  (gx ≈  0,    gy ≈ -9.8)
-     * - Landscape top-left (CCW 90°):  270°   (gx ≈ +9.8,  gy ≈  0)
+     * Atomically locks the latest stable gravity orientation as a standard `Surface.ROTATION_*`
+     * constant and delegates final rotation math to [CameraOrientation] (single source of truth).
      */
     fun lockForCapture(
         sensorOrientation: Int,
-        isBackCamera: Boolean = true
+        lensFacing: Int = android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK
     ): LockedCaptureOrientation = synchronized(lock) {
         val devDeg = stableOrientationDeg
-        val rot = computeCaptureRotationDegrees(sensorOrientation, devDeg, isBackCamera)
+        val surfaceRot = CameraOrientation.deviceDegreesToSurfaceRotation(devDeg)
+        val spec = CameraOrientation.compute(sensorOrientation, lensFacing, surfaceRot)
         LockedCaptureOrientation(
             deviceOrientationDegrees = devDeg,
-            captureRotationDegrees = rot,
+            captureRotationDegrees = spec.rotationDegrees,
             usedFallbackFlatHold = lastWasFlat || !hasReceivedSample,
-            sensorSourceLabel = sourceLabel
+            sensorSourceLabel = sourceLabel,
+            surfaceRotation = surfaceRot,
+            orientationSpec = spec
         )
     }
 
@@ -106,7 +107,6 @@ class GravityOrientationTracker(context: Context) : SensorEventListener {
                 filteredGz = rawZ
                 hasReceivedSample = true
             } else {
-                // Heavier low-pass filtering for raw accelerometer fallback; lighter for fused TYPE_GRAVITY.
                 val alpha = if (event.sensor.type == Sensor.TYPE_ACCELEROMETER) 0.82f else 0.60f
                 filteredGx = alpha * filteredGx + (1f - alpha) * rawX
                 filteredGy = alpha * filteredGy + (1f - alpha) * rawY
@@ -115,17 +115,14 @@ class GravityOrientationTracker(context: Context) : SensorEventListener {
 
             val planarMag = sqrt(filteredGx * filteredGx + filteredGy * filteredGy)
             if (planarMag < FLAT_THRESHOLD_MS2) {
-                // Phone held nearly flat: keep last stable orientation to prevent random flips.
                 lastWasFlat = true
                 return
             }
             lastWasFlat = false
 
-            // OrientationEventListener CW angle: atan2(-gx, gy) mapped to [0, 360).
             var angleDeg = Math.toDegrees(atan2(-filteredGx.toDouble(), filteredGy.toDouble())).toFloat()
             if (angleDeg < 0f) angleDeg += 360f
 
-            // Hysteresis: require moving at least 63° away from current cardinal angle (18° past 45° boundary).
             val deltaFromCurrent = shortestAngularDistance(angleDeg, stableOrientationDeg.toFloat())
             if (deltaFromCurrent >= HYSTERESIS_SWITCH_DEG) {
                 stableOrientationDeg = when {
@@ -149,24 +146,9 @@ class GravityOrientationTracker(context: Context) : SensorEventListener {
         private const val FLAT_THRESHOLD_MS2 = 3.2f
         private const val HYSTERESIS_SWITCH_DEG = 63f
 
-        fun computeCaptureRotationDegrees(
-            sensorOrientation: Int,
-            deviceOrientationDegrees: Int,
-            isBackCamera: Boolean
-        ): Int {
-            val normalizedDevice = (((deviceOrientationDegrees % 360) + 360) % 360)
-            return if (isBackCamera) {
-                (sensorOrientation + normalizedDevice) % 360
-            } else {
-                (sensorOrientation - normalizedDevice + 360) % 360
-            }
-        }
-
-        fun orientationName(deviceOrientationDegrees: Int): String = when (((deviceOrientationDegrees % 360) + 360) % 360) {
-            90 -> "Landscape Right (90°)"
-            180 -> "Reverse Portrait (180°)"
-            270 -> "Landscape Left (270°)"
-            else -> "Portrait (0°)"
+        fun orientationName(deviceOrientationDegrees: Int): String {
+            val surfaceRot = CameraOrientation.deviceDegreesToSurfaceRotation(deviceOrientationDegrees)
+            return CameraOrientation.surfaceRotationLabel(surfaceRot)
         }
     }
 }

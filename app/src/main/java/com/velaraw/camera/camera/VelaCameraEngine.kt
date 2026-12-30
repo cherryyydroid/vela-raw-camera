@@ -32,9 +32,12 @@ import com.velaraw.camera.data.FormatMode
 import com.velaraw.camera.data.LiveTelemetry
 import com.velaraw.camera.data.ManualControlsState
 import com.velaraw.camera.data.MeteringMode
+import com.velaraw.camera.data.OutputResolution
 import com.velaraw.camera.data.SceneLuminanceStats
 import com.velaraw.camera.data.SensorDiagnostics
 import com.velaraw.camera.data.ShutterFloor
+import java.io.File
+import java.io.FileOutputStream
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -56,11 +59,10 @@ import kotlin.math.abs
  * Direct Camera2 photography engine — zero CameraX wrappers, zero video recording paths.
  *
  * Manages:
- * - Full-sensor preview stream + lightweight YUV analysis stream (histogram, zebra, peaking)
- * - Direct RAW_SENSOR capture (64MP max-resolution when exposed by HAL, clean 16MP fallback)
- * - Neutral cinema-flat JPEG companion stream (EDGE_OFF, NR_MINIMAL, flat neutral tone curve)
- * - Motion-aware portrait exposure + max-light 1x exposure & manual overrides
- * - Atomic capture-time gravity orientation locking & face-weighted AE metering
+ * - Full-sensor preview stream + lightweight YUV analysis stream (histogram, zebra, peaking, sky/face AE)
+ * - Direct full-native 16.0MP (4624×3468) RAW_SENSOR burst capture (up to 8 frames streamed to disk)
+ *   for Sabre-style Bayer MFSR (16MP/24MP/32MP); largest 4:3 JPEG fallback only if RAW fails
+ * - Face-weighted backlit exposure engine & atomic capture-time gravity orientation lock via [CameraOrientation]
  */
 class VelaCameraEngine(private val context: Context) {
 
@@ -85,7 +87,12 @@ class VelaCameraEngine(private val context: Context) {
         val orientationFlatFallback: Boolean = false,
         val sceneStats: SceneLuminanceStats = SceneLuminanceStats(),
         val captureWallMs: Long = 0L,
-        val previewZoomRatio: Float = 1.0f
+        val previewZoomRatio: Float = 1.0f,
+        val rawFrameFiles: List<File> = emptyList(),
+        val rawRowStrideBytes: Int = 0,
+        val rawMetadata: BayerSuperResEngine.RawMetadata? = null,
+        val surfaceRotation: Int = Surface.ROTATION_0,
+        val lensFacing: Int = CameraCharacteristics.LENS_FACING_BACK
     )
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -110,6 +117,7 @@ class VelaCameraEngine(private val context: Context) {
     private var activeJpegSize: Size? = null
     private var sessionUsesMaxRes: Boolean = false
     private var sessionUsesPortraitStream: Boolean = false
+    private var sessionUsingRawPrimary: Boolean = false
     private var activePortraitPhysicalId: String? = null
 
     private var currentCaptureMode: CaptureMode = CaptureMode.PHOTO
@@ -117,6 +125,7 @@ class VelaCameraEngine(private val context: Context) {
     private var currentFocalPreset: FocalPreset = FocalPreset.WIDE_1X
     private var currentFlashMode: FlashMode = FlashMode.OFF
     private var currentShutterFloor: ShutterFloor = ShutterFloor.FLOOR_1_20
+    private var currentOutputResolution: OutputResolution = OutputResolution.SUPER_RES_24MP
     private var currentManual: ManualControlsState = ManualControlsState()
     private var prioritize64Mp: Boolean = true
     private var showHistogram: Boolean = true
@@ -137,10 +146,13 @@ class VelaCameraEngine(private val context: Context) {
 
     // In-flight single/burst capture collectors
     private val rawFrameCollector = mutableListOf<MultiFrameBurstMerger.RawBurstFrame>()
+    private val rawSpoolFileCollector = mutableListOf<File>()
     private val jpegFrameCollector = mutableListOf<ByteArray>()
     private val captureLock = Any()
     private var expectedRawFrames = 0
     private var expectedJpegFrames = 0
+    private var activeRawSpoolDir: File? = null
+    private var lastRawRowStrideBytes: Int = 0
     private var pendingRawDone: CompletableDeferred<Unit>? = null
     private var pendingJpegDone: CompletableDeferred<Unit>? = null
     private val pendingCaptureResults = ConcurrentHashMap<Long, TotalCaptureResult>()
@@ -171,9 +183,14 @@ class VelaCameraEngine(private val context: Context) {
     }
 
     fun getCurrentOrientationSnapshot(): GravityOrientationTracker.LockedCaptureOrientation {
-        val sensorOrient = profile?.sensorOrientation ?: 90
-        return gravityTracker.lockForCapture(sensorOrient, isBackCamera = true)
+        val p = profile
+        return gravityTracker.lockForCapture(
+            sensorOrientation = p?.sensorOrientation ?: 90,
+            lensFacing = p?.lensFacing ?: CameraCharacteristics.LENS_FACING_BACK
+        )
     }
+
+    fun isUsingRawPrimary(): Boolean = sessionUsingRawPrimary && rawReader != null
 
     fun clearError() {
         _errorMessage.value = null
@@ -271,7 +288,8 @@ class VelaCameraEngine(private val context: Context) {
         showHistogram: Boolean,
         showZebra: Boolean,
         showFocusPeaking: Boolean,
-        captureMode: CaptureMode = currentCaptureMode
+        captureMode: CaptureMode = currentCaptureMode,
+        outputResolution: OutputResolution = currentOutputResolution
     ) {
         val wantMaxResBefore = shouldRequestMaxRes(currentFormatMode, this.prioritize64Mp)
         val wantMaxResAfter = shouldRequestMaxRes(formatMode, prioritize64Mp)
@@ -283,6 +301,7 @@ class VelaCameraEngine(private val context: Context) {
         currentFocalPreset = focalPreset
         currentFlashMode = flashMode
         currentShutterFloor = shutterFloor
+        currentOutputResolution = outputResolution
         currentManual = manual
         this.prioritize64Mp = prioritize64Mp
         this.showHistogram = showHistogram
@@ -350,13 +369,15 @@ class VelaCameraEngine(private val context: Context) {
     }
 
     /**
-     * Executes a pure stills capture (single frame or 4-frame burst merge) with atomic
-     * capture-time gravity orientation lock.
+     * Executes a pure stills capture directly from full-native 16.0MP RAW_SENSOR (6–8 frames for
+     * Sabre-style Bayer MFSR spooled to [spoolDir]), falling back to largest 4:3 JPEG only if RAW
+     * is unavailable or session configuration required fallback.
      */
     suspend fun captureStill(
         wantRaw: Boolean,
         wantNeutral: Boolean,
-        burstCount: Int
+        burstCount: Int,
+        spoolDir: File? = null
     ): StillCaptureOutput? {
         val device = cameraDevice ?: return null
         val session = captureSession ?: return null
@@ -366,21 +387,22 @@ class VelaCameraEngine(private val context: Context) {
         if (!isCapturing.compareAndSet(false, true)) return null
         val captureStartNs = System.nanoTime()
 
-        // Atomically lock physical gravity orientation at shutter activation.
-        val lockedOrient = gravityTracker.lockForCapture(p.sensorOrientation, isBackCamera = true)
-        val sceneSnapshot = latestSceneStats
+        // Atomically lock physical gravity orientation via centralized CameraOrientation.
+        val lockedOrient = gravityTracker.lockForCapture(p.sensorOrientation, p.lensFacing)
+        val faceRectSnapshot = activeFaceMeteringRect
+        val sceneSnapshot = latestSceneStats.copy(hasFaceLock = faceRectSnapshot != null)
         val previewZoomAtCapture = currentFocalPreset.multiplier.coerceIn(1.0f, p.diagnostics.maxZoomRatio)
 
-        val useRaw = wantRaw && rawReader != null && p.diagnostics.supportsRaw
-        val useJpeg = wantNeutral && jpegReader != null
-        val safeBurst = burstCount.coerceIn(1, 4)
+        val useRaw = (wantRaw || sessionUsingRawPrimary) && rawReader != null && p.diagnostics.supportsRaw
+        val useJpeg = (!useRaw || (wantNeutral && jpegReader != null && !sessionUsingRawPrimary)) && jpegReader != null
+        val safeBurst = burstCount.coerceIn(1, 8)
 
         val isPortraitSession = sessionUsesPortraitStream && currentCaptureMode == CaptureMode.PORTRAIT_3X
-        val portraitNative64 = isPortraitSession && CameraCapabilities.isNative64MpClass(activeJpegSize)
+        val portraitNative64 = isPortraitSession && CameraCapabilities.isNative64MpClass(activeRawSize ?: activeJpegSize)
 
         try {
             val userEvStops = currentManual.evBiasSteps * p.diagnostics.evStepFloat
-            val autoHighlightAllowed = isPortraitSession &&
+            val autoHighlightAllowed = (isPortraitSession || faceRectSnapshot != null) &&
                 currentManual.manualIso == null &&
                 currentManual.manualShutterNs == null &&
                 currentManual.evBiasSteps == 0
@@ -389,7 +411,7 @@ class VelaCameraEngine(private val context: Context) {
             } else {
                 0f
             }
-            val decision = if (isPortraitSession) {
+            val decision = if (isPortraitSession || safeBurst >= 6) {
                 ExposureEngine.computeMotionAwarePortraitExposure(
                     meteredIso = lastMeteredIso,
                     meteredExposureNs = lastMeteredExposureNs,
@@ -409,11 +431,15 @@ class VelaCameraEngine(private val context: Context) {
                 )
             }
 
+            spoolDir?.mkdirs()
             val rawDone = CompletableDeferred<Unit>()
             val jpegDone = CompletableDeferred<Unit>()
             synchronized(captureLock) {
                 rawFrameCollector.clear()
+                rawSpoolFileCollector.clear()
                 jpegFrameCollector.clear()
+                activeRawSpoolDir = if (useRaw) spoolDir else null
+                lastRawRowStrideBytes = 0
                 expectedRawFrames = if (useRaw) safeBurst else 0
                 expectedJpegFrames = if (useJpeg) safeBurst else 0
                 pendingRawDone = rawDone
@@ -438,9 +464,9 @@ class VelaCameraEngine(private val context: Context) {
                         )
                     }
 
-                    // In 3x Portrait mode, always capture full uncropped 4:3 sensor readout (zoom 1.0f)
-                    // so HAL never delivers a 9:16 crop or mushy digital zoom.
-                    if (isPortraitSession) {
+                    // Always capture FULL uncropped sensor readout when RAW_SENSOR drives MFSR or in Portrait
+                    // so registration gets maximum texture and 2x/3x crops happen cleanly AFTER Bayer MFSR.
+                    if (isPortraitSession || useRaw) {
                         try {
                             set(CaptureRequest.CONTROL_ZOOM_RATIO, 1.0f)
                         } catch (_: Throwable) {
@@ -471,7 +497,7 @@ class VelaCameraEngine(private val context: Context) {
                         set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, targetEvSteps)
                     }
 
-                    // Flash mode (only when AE auto/flash applies; manual torch handles continuous fill).
+                    // Flash mode
                     if (p.diagnostics.supportsFlash) {
                         when (currentFlashMode) {
                             FlashMode.OFF -> set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF)
@@ -511,19 +537,24 @@ class VelaCameraEngine(private val context: Context) {
                         set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
                     }
 
-                    // Metering region (prefer face-weighted AE in 3x Portrait Matrix mode)
-                    val portraitFaceRect = if (isPortraitSession && currentManual.meteringMode == MeteringMode.MATRIX) {
-                        activeFaceMeteringRect
-                    } else null
-                    if (portraitFaceRect != null) {
-                        set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(portraitFaceRect))
-                    } else {
-                        ExposureEngine.buildMeteringRects(p.activeArrayDefault, currentManual.meteringMode)
-                            ?.let { set(CaptureRequest.CONTROL_AE_REGIONS, it) }
+                    // Strong face-weighted / non-sky subject AE metering so overcast skies don't darken faces
+                    when {
+                        faceRectSnapshot != null && currentManual.meteringMode == MeteringMode.MATRIX ->
+                            set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(faceRectSnapshot))
+                        isPortraitSession && currentManual.meteringMode == MeteringMode.MATRIX ->
+                            set(
+                                CaptureRequest.CONTROL_AE_REGIONS,
+                                ExposureEngine.buildPortraitSubjectMeteringRect(p.activeArrayDefault, p.sensorOrientation)
+                            )
+                        else ->
+                            ExposureEngine.buildMeteringRects(p.activeArrayDefault, currentManual.meteringMode)
+                                ?.let { set(CaptureRequest.CONTROL_AE_REGIONS, it) }
                     }
 
-                    set(CaptureRequest.JPEG_QUALITY, 100.toByte())
-                    set(CaptureRequest.JPEG_ORIENTATION, lockedOrient.captureRotationDegrees)
+                    if (useJpeg) {
+                        set(CaptureRequest.JPEG_QUALITY, 100.toByte())
+                        set(CaptureRequest.JPEG_ORIENTATION, lockedOrient.captureRotationDegrees)
+                    }
                 }.build()
             }
 
@@ -563,45 +594,58 @@ class VelaCameraEngine(private val context: Context) {
             }
 
             val exposureMs = decision.exposureTimeNs / 1_000_000L
-            val timeoutMs = if (isPortraitSession) {
-                ((exposureMs + 1400L) * safeBurst + 4500L).coerceAtLeast(8000L)
-            } else {
-                (exposureMs * safeBurst + 4500L).coerceAtLeast(5000L)
-            }
+            val timeoutMs = ((exposureMs + 950L) * safeBurst + 5000L).coerceAtLeast(9000L)
             withTimeoutOrNull(timeoutMs) {
                 rawDone.await()
                 jpegDone.await()
             }
 
             val collectedRaw: List<MultiFrameBurstMerger.RawBurstFrame>
+            val collectedRawFiles: List<File>
             val collectedJpeg: List<ByteArray>
             val resultMeta: TotalCaptureResult?
+            val capturedStride: Int
             synchronized(captureLock) {
                 collectedRaw = rawFrameCollector.toList()
+                collectedRawFiles = rawSpoolFileCollector.toList()
                 collectedJpeg = jpegFrameCollector.toList()
                 resultMeta = latestCaptureResult
+                capturedStride = lastRawRowStrideBytes
                 rawFrameCollector.clear()
+                rawSpoolFileCollector.clear()
                 jpegFrameCollector.clear()
+                activeRawSpoolDir = null
                 pendingRawDone = null
                 pendingJpegDone = null
             }
             pendingCaptureResults.clear()
 
-            if (collectedRaw.isEmpty() && collectedJpeg.isEmpty()) {
+            if (collectedRaw.isEmpty() && collectedRawFiles.isEmpty() && collectedJpeg.isEmpty()) {
                 return null
             }
 
             val captureWallMs = ((System.nanoTime() - captureStartNs) / 1_000_000L).coerceAtLeast(1L)
             val whiteLevel = p.characteristics.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023
-            val appliedZoomRatio = if (isPortraitSession || sessionUsesMaxRes) {
+            val appliedZoomRatio = if (isPortraitSession || useRaw || sessionUsesMaxRes) {
                 1.0f
             } else {
                 currentFocalPreset.multiplier.coerceAtMost(p.diagnostics.maxZoomRatio)
             }
 
+            val rawSizeFinal = activeRawSize
+            val rawMeta = if (useRaw && rawSizeFinal != null && capturedStride > 0) {
+                BayerSuperResEngine.extractRawMetadata(
+                    width = rawSizeFinal.width,
+                    height = rawSizeFinal.height,
+                    rowStrideBytes = capturedStride,
+                    characteristics = p.characteristics,
+                    captureResult = resultMeta
+                )
+            } else null
+
             return StillCaptureOutput(
                 rawFrames = collectedRaw,
-                rawSize = activeRawSize,
+                rawSize = rawSizeFinal,
                 jpegFrames = collectedJpeg,
                 captureResult = resultMeta,
                 characteristics = p.characteristics,
@@ -620,7 +664,12 @@ class VelaCameraEngine(private val context: Context) {
                 orientationFlatFallback = lockedOrient.usedFallbackFlatHold,
                 sceneStats = sceneSnapshot,
                 captureWallMs = captureWallMs,
-                previewZoomRatio = previewZoomAtCapture
+                previewZoomRatio = previewZoomAtCapture,
+                rawFrameFiles = collectedRawFiles,
+                rawRowStrideBytes = capturedStride,
+                rawMetadata = rawMeta,
+                surfaceRotation = lockedOrient.surfaceRotation,
+                lensFacing = p.lensFacing
             )
         } catch (t: Throwable) {
             _errorMessage.value = "Capture failed: ${t.message}"
@@ -637,7 +686,10 @@ class VelaCameraEngine(private val context: Context) {
             p.diagnostics.supportsUltraHighRes
     }
 
-    private fun createCaptureSession(forceStandardFallback: Boolean = false) {
+    private fun createCaptureSession(
+        forceStandardFallback: Boolean = false,
+        forceJpegFallback: Boolean = false
+    ) {
         val device = cameraDevice ?: return
         val p = profile ?: return
         val st = previewSurfaceTexture ?: return
@@ -649,6 +701,7 @@ class VelaCameraEngine(private val context: Context) {
         releaseReaders()
 
         val isPortraitMode = currentCaptureMode == CaptureMode.PORTRAIT_3X
+        val useRawPrimary = !forceJpegFallback && p.diagnostics.supportsRaw && p.rawSizeDefault != null
         val usePortraitNative64 = !forceStandardFallback && isPortraitMode && p.portraitNative64MpSize != null
         val tryMaxRes = !forceStandardFallback && (
             shouldRequestMaxRes(currentFormatMode, prioritize64Mp) ||
@@ -659,7 +712,7 @@ class VelaCameraEngine(private val context: Context) {
         runCatching { previewSurface?.release() }
         previewSurface = Surface(st)
 
-        // Lightweight YUV stream for histogram, highlight zebra, and Sobel focus peaking.
+        // Lightweight YUV stream for histogram, zebra, peaking, and backlit sky/subject luminance split.
         val analysisImgReader = ImageReader.newInstance(320, 240, ImageFormat.YUV_420_888, 2).apply {
             setOnImageAvailableListener({ reader ->
                 val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
@@ -676,7 +729,8 @@ class VelaCameraEngine(private val context: Context) {
                             showFocusPeaking = showFocusPeaking
                         )
                         if (frame != null) {
-                            latestSceneStats = frame.sceneStats
+                            val enriched = frame.sceneStats.copy(hasFaceLock = activeFaceMeteringRect != null)
+                            latestSceneStats = enriched
                             _telemetry.update {
                                 it.copy(
                                     histogram = frame.histogram,
@@ -686,7 +740,7 @@ class VelaCameraEngine(private val context: Context) {
                             if (showZebra || showFocusPeaking) {
                                 _overlayBitmap.value = frame.overlayBitmap
                             }
-                            updateHighlightProtectionGuard(frame.sceneStats, p)
+                            updateHighlightProtectionGuard(enriched, p)
                         }
                     }
                 } finally {
@@ -702,24 +756,20 @@ class VelaCameraEngine(private val context: Context) {
             p.rawSizeDefault
         }
         val chosenJpegSize = if (isPortraitMode) {
-            // Strictly enforce 4:3 sensor ratio in 3x Portrait mode (never 2160x3840 9:16).
-            when {
-                usePortraitNative64 && p.portraitNative64MpSize != null -> p.portraitNative64MpSize
-                p.portraitJpegSize4x3 != null -> p.portraitJpegSize4x3
-                else -> p.jpegSizeDefault ?: Size(4624, 3468)
-            }
+            p.portraitNative64MpSize ?: p.portraitJpegSize4x3 ?: p.jpegSizeDefault ?: Size(4624, 3468)
         } else {
             if (tryMaxRes && p.jpegSizeMaxRes != null) {
                 p.jpegSizeMaxRes
             } else {
-                p.jpegSizeDefault ?: Size(4000, 3000)
+                p.jpegSizeDefault ?: Size(4624, 3468)
             }
         }
 
-        val physicalIdForJpeg = if (usePortraitNative64) p.portraitPhysicalCameraId else null
+        val physicalIdForJpeg = if (!useRawPrimary && usePortraitNative64) p.portraitPhysicalCameraId else null
 
-        activeRawSize = chosenRawSize
-        activeJpegSize = chosenJpegSize
+        activeRawSize = if (useRawPrimary) chosenRawSize else null
+        activeJpegSize = if (!useRawPrimary) chosenJpegSize else null
+        sessionUsingRawPrimary = useRawPrimary
         sessionUsesPortraitStream = isPortraitMode
         activePortraitPhysicalId = physicalIdForJpeg
         sessionUsesMaxRes = tryMaxRes && (p.rawSizeMaxRes != null || p.jpegSizeMaxRes != null || (usePortraitNative64 && p.portraitUsesMaxResMap))
@@ -728,41 +778,40 @@ class VelaCameraEngine(private val context: Context) {
         outputs.add(OutputConfiguration(previewSurface!!))
         outputs.add(OutputConfiguration(analysisImgReader.surface))
 
-        jpegReader = ImageReader.newInstance(chosenJpegSize.width, chosenJpegSize.height, ImageFormat.JPEG, 5).apply {
-            setOnImageAvailableListener({ reader ->
-                val img = reader.acquireNextImage() ?: return@setOnImageAvailableListener
-                try {
-                    val buf = img.planes[0].buffer
-                    val bytes = ByteArray(buf.remaining())
-                    buf.get(bytes)
-                    synchronized(captureLock) {
-                        if (expectedJpegFrames > 0) {
-                            jpegFrameCollector.add(bytes)
-                            if (jpegFrameCollector.size >= expectedJpegFrames) {
-                                pendingJpegDone?.complete(Unit)
-                            }
-                        }
-                    }
-                } finally {
-                    img.close()
-                }
-            }, handler)
-        }
-        val jpegOutputConfig = OutputConfiguration(jpegReader!!.surface).apply {
-            if (physicalIdForJpeg != null) {
-                runCatching { setPhysicalCameraId(physicalIdForJpeg) }
-            }
-        }
-        outputs.add(jpegOutputConfig)
-
-        if (p.diagnostics.supportsRaw && chosenRawSize != null) {
-            rawReader = ImageReader.newInstance(chosenRawSize.width, chosenRawSize.height, ImageFormat.RAW_SENSOR, 6).apply {
+        // Capture directly from full native RAW_SENSOR (16.0MP 4624×3468) for Photo & Portrait!
+        // Only allocate JPEG stream as a fallback when RAW_SENSOR is unavailable or rejected by HAL.
+        if (useRawPrimary && chosenRawSize != null) {
+            rawReader = ImageReader.newInstance(chosenRawSize.width, chosenRawSize.height, ImageFormat.RAW_SENSOR, 10).apply {
                 setOnImageAvailableListener({ reader ->
                     val img: Image = reader.acquireNextImage() ?: return@setOnImageAvailableListener
                     try {
-                        val frame = MultiFrameBurstMerger.copyRawFrame(img)
+                        val plane = img.planes[0]
+                        val stride = plane.rowStride
+                        val spoolDir: File?
+                        val frameIdx: Int
                         synchronized(captureLock) {
-                            if (expectedRawFrames > 0) {
+                            if (expectedRawFrames <= 0) return@setOnImageAvailableListener
+                            lastRawRowStrideBytes = stride
+                            spoolDir = activeRawSpoolDir
+                            frameIdx = rawSpoolFileCollector.size + rawFrameCollector.size
+                        }
+                        if (spoolDir != null) {
+                            val targetFile = File(spoolDir, "raw_$frameIdx.bin")
+                            val dup = plane.buffer.duplicate().apply { rewind() }
+                            FileOutputStream(targetFile).channel.use { fc ->
+                                while (dup.hasRemaining()) {
+                                    fc.write(dup)
+                                }
+                            }
+                            synchronized(captureLock) {
+                                rawSpoolFileCollector.add(targetFile)
+                                if (rawSpoolFileCollector.size >= expectedRawFrames) {
+                                    pendingRawDone?.complete(Unit)
+                                }
+                            }
+                        } else {
+                            val frame = MultiFrameBurstMerger.copyRawFrame(img)
+                            synchronized(captureLock) {
                                 rawFrameCollector.add(frame)
                                 if (rawFrameCollector.size >= expectedRawFrames) {
                                     pendingRawDone?.complete(Unit)
@@ -775,6 +824,33 @@ class VelaCameraEngine(private val context: Context) {
                 }, handler)
             }
             outputs.add(OutputConfiguration(rawReader!!.surface))
+        } else {
+            jpegReader = ImageReader.newInstance(chosenJpegSize.width, chosenJpegSize.height, ImageFormat.JPEG, 5).apply {
+                setOnImageAvailableListener({ reader ->
+                    val img = reader.acquireNextImage() ?: return@setOnImageAvailableListener
+                    try {
+                        val buf = img.planes[0].buffer
+                        val bytes = ByteArray(buf.remaining())
+                        buf.get(bytes)
+                        synchronized(captureLock) {
+                            if (expectedJpegFrames > 0) {
+                                jpegFrameCollector.add(bytes)
+                                if (jpegFrameCollector.size >= expectedJpegFrames) {
+                                    pendingJpegDone?.complete(Unit)
+                                }
+                            }
+                        }
+                    } finally {
+                        img.close()
+                    }
+                }, handler)
+            }
+            val jpegOutputConfig = OutputConfiguration(jpegReader!!.surface).apply {
+                if (physicalIdForJpeg != null) {
+                    runCatching { setPhysicalCameraId(physicalIdForJpeg) }
+                }
+            }
+            outputs.add(jpegOutputConfig)
         }
 
         val stateCallback = object : CameraCaptureSession.StateCallback() {
@@ -790,11 +866,13 @@ class VelaCameraEngine(private val context: Context) {
 
             override fun onConfigureFailed(session: CameraCaptureSession) {
                 if (token != captureSessionId.get()) return
-                if (!forceStandardFallback && (sessionUsesMaxRes || physicalIdForJpeg != null)) {
-                    // Graceful fallback to primary logical sensor's full 4:3 stream (e.g., 16MP burst -> 64MP SR in Portrait).
-                    createCaptureSession(forceStandardFallback = true)
-                } else {
-                    _errorMessage.value = "Failed to configure camera capture session."
+                when {
+                    !forceStandardFallback && (sessionUsesMaxRes || physicalIdForJpeg != null) ->
+                        createCaptureSession(forceStandardFallback = true, forceJpegFallback = forceJpegFallback)
+                    !forceJpegFallback && useRawPrimary ->
+                        createCaptureSession(forceStandardFallback = true, forceJpegFallback = true)
+                    else ->
+                        _errorMessage.value = "Failed to configure camera capture session."
                 }
             }
         }
@@ -808,10 +886,13 @@ class VelaCameraEngine(private val context: Context) {
             )
             device.createCaptureSession(sessionConfig)
         } catch (t: Throwable) {
-            if (!forceStandardFallback && (sessionUsesMaxRes || physicalIdForJpeg != null)) {
-                createCaptureSession(forceStandardFallback = true)
-            } else {
-                _errorMessage.value = "Session error: ${t.message}"
+            when {
+                !forceStandardFallback && (sessionUsesMaxRes || physicalIdForJpeg != null) ->
+                    createCaptureSession(forceStandardFallback = true, forceJpegFallback = forceJpegFallback)
+                !forceJpegFallback && useRawPrimary ->
+                    createCaptureSession(forceStandardFallback = true, forceJpegFallback = true)
+                else ->
+                    _errorMessage.value = "Session error: ${t.message}"
             }
         }
     }
@@ -834,12 +915,11 @@ class VelaCameraEngine(private val context: Context) {
     }
 
     /**
-     * Smoothly biases Camera2 AE compensation gently using smart highlight statistics
-     * (ignoring pinpoint specular glints and guarding dim portrait midtones).
-     * Leaves manual overrides, normal 1x Photo mode, and linear .dng RAW untouched.
+     * Smoothly biases Camera2 AE compensation using backlit face-weighted non-sky statistics.
+     * Leaves manual overrides and untouched linear `.dng` metadata accurate.
      */
     private fun updateHighlightProtectionGuard(sceneStats: SceneLuminanceStats, p: CameraProfile) {
-        val eligible = currentCaptureMode == CaptureMode.PORTRAIT_3X &&
+        val eligible = (currentCaptureMode == CaptureMode.PORTRAIT_3X || sceneStats.hasFaceLock) &&
             currentManual.manualIso == null &&
             currentManual.manualShutterNs == null &&
             currentManual.evBiasSteps == 0 &&
@@ -854,11 +934,11 @@ class VelaCameraEngine(private val context: Context) {
         }
 
         val targetEv = ExposureEngine.computeSmartHighlightBiasEv(sceneStats)
-        highlightGuardEv = (highlightGuardEv * 0.65f + targetEv * 0.35f).coerceIn(-0.67f, 0.20f)
+        highlightGuardEv = (highlightGuardEv * 0.65f + targetEv * 0.35f).coerceIn(-0.50f, 0.55f)
 
         val evStep = p.diagnostics.evStepFloat.takeIf { it > 0f } ?: return
-        val maxNegSteps = -(0.67f / evStep).toInt().coerceAtLeast(1)
-        val maxPosSteps = (0.20f / evStep).toInt().coerceAtLeast(0)
+        val maxNegSteps = -(0.50f / evStep).toInt().coerceAtLeast(1)
+        val maxPosSteps = (0.55f / evStep).toInt().coerceAtLeast(1)
         val targetSteps = kotlin.math.round(highlightGuardEv / evStep).toInt().coerceIn(maxNegSteps, maxPosSteps)
         if (targetSteps != lastAppliedHighlightGuardSteps) {
             lastAppliedHighlightGuardSteps = targetSteps
@@ -870,22 +950,14 @@ class VelaCameraEngine(private val context: Context) {
         ExposureEngine.applyCinemaFlatIsp(builder, p)
         applyZoom(builder, p, currentFocalPreset, maxResActive = false)
 
-        // Enable lightweight hardware face detection when supported so 3x Portrait AE favors faces.
+        // Keep lightweight hardware face detection enabled so overcast skies never darken faces.
         val faceModes = p.characteristics.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES)
             ?: IntArray(0)
-        if (currentCaptureMode == CaptureMode.PORTRAIT_3X &&
-            faceModes.contains(CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE)
-        ) {
+        if (faceModes.contains(CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE)) {
             builder.set(
                 CaptureRequest.STATISTICS_FACE_DETECT_MODE,
                 CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE
             )
-        } else if (faceModes.contains(CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF)) {
-            builder.set(
-                CaptureRequest.STATISTICS_FACE_DETECT_MODE,
-                CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF
-            )
-            activeFaceMeteringRect = null
         }
 
         val manualIso = currentManual.manualIso
@@ -898,7 +970,9 @@ class VelaCameraEngine(private val context: Context) {
             builder.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
             builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
         } else {
-            val guardSteps = if (currentCaptureMode == CaptureMode.PORTRAIT_3X && currentManual.evBiasSteps == 0) {
+            val guardSteps = if (currentManual.evBiasSteps == 0 &&
+                (currentCaptureMode == CaptureMode.PORTRAIT_3X || activeFaceMeteringRect != null)
+            ) {
                 lastAppliedHighlightGuardSteps
             } else 0
             builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
@@ -909,13 +983,15 @@ class VelaCameraEngine(private val context: Context) {
                     p.diagnostics.evRangeSteps.last
                 )
             )
-            val faceRect = if (currentCaptureMode == CaptureMode.PORTRAIT_3X && currentManual.meteringMode == MeteringMode.MATRIX) {
-                activeFaceMeteringRect
-            } else null
-            if (faceRect != null) {
-                builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(faceRect))
-            } else {
-                ExposureEngine.buildMeteringRects(p.activeArrayDefault, currentManual.meteringMode)
+            val faceRect = if (currentManual.meteringMode == MeteringMode.MATRIX) activeFaceMeteringRect else null
+            when {
+                faceRect != null -> builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(faceRect))
+                currentCaptureMode == CaptureMode.PORTRAIT_3X && currentManual.meteringMode == MeteringMode.MATRIX ->
+                    builder.set(
+                        CaptureRequest.CONTROL_AE_REGIONS,
+                        ExposureEngine.buildPortraitSubjectMeteringRect(p.activeArrayDefault, p.sensorOrientation)
+                    )
+                else -> ExposureEngine.buildMeteringRects(p.activeArrayDefault, currentManual.meteringMode)
                     ?.let { builder.set(CaptureRequest.CONTROL_AE_REGIONS, it) }
             }
         }
@@ -954,7 +1030,6 @@ class VelaCameraEngine(private val context: Context) {
         maxResActive: Boolean
     ): Float {
         if (maxResActive) {
-            // Keep full 64MP readout for max-res still captures; 2x/3x cropping happens cleanly post-readout.
             return 1.0f
         }
         val targetZoom = preset.multiplier.coerceIn(1.0f, p.diagnostics.maxZoomRatio)
@@ -989,32 +1064,32 @@ class VelaCameraEngine(private val context: Context) {
                 lastMeteredExposureNs = exp
             }
 
-            if (currentCaptureMode == CaptureMode.PORTRAIT_3X) {
-                val faces = result.get(CaptureResult.STATISTICS_FACES)
-                val activeArr = profile?.activeArrayDefault
-                if (!faces.isNullOrEmpty() && activeArr != null) {
-                    val primary = faces.maxByOrNull { it.bounds.width() * it.bounds.height() }
-                    val b = primary?.bounds
-                    if (b != null && b.width() > 24 && b.height() > 24) {
-                        val clamped = Rect(
-                            b.left.coerceIn(activeArr.left, activeArr.right - 16),
-                            b.top.coerceIn(activeArr.top, activeArr.bottom - 16),
-                            b.right.coerceIn(activeArr.left + 16, activeArr.right),
-                            b.bottom.coerceIn(activeArr.top + 16, activeArr.bottom)
-                        )
-                        if (clamped.width() >= 16 && clamped.height() >= 16) {
-                            activeFaceMeteringRect = MeteringRectangle(clamped, 600)
-                        }
+            // Strong face-weighted AE metering (padded 1.15x around cheeks/forehead, METERING_WEIGHT_MAX).
+            val faces = result.get(CaptureResult.STATISTICS_FACES)
+            val activeArr = profile?.activeArrayDefault
+            if (!faces.isNullOrEmpty() && activeArr != null) {
+                val primary = faces.maxByOrNull { it.bounds.width() * it.bounds.height() }
+                val b = primary?.bounds
+                if (b != null && b.width() > 24 && b.height() > 24) {
+                    val padX = (b.width() * 0.12f).toInt()
+                    val padY = (b.height() * 0.12f).toInt()
+                    val clamped = Rect(
+                        (b.left - padX).coerceIn(activeArr.left, activeArr.right - 16),
+                        (b.top - padY).coerceIn(activeArr.top, activeArr.bottom - 16),
+                        (b.right + padX).coerceIn(activeArr.left + 16, activeArr.right),
+                        (b.bottom + padY).coerceIn(activeArr.top + 16, activeArr.bottom)
+                    )
+                    if (clamped.width() >= 16 && clamped.height() >= 16) {
+                        activeFaceMeteringRect = MeteringRectangle(clamped, MeteringRectangle.METERING_WEIGHT_MAX)
                     }
-                } else {
-                    activeFaceMeteringRect = null
                 }
+            } else {
+                activeFaceMeteringRect = null
             }
 
             val isLocked = afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
                 afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED
 
-            // Keep live telemetry readout smooth without unnecessary jitter.
             val current = _telemetry.value
             if (abs(current.iso - iso) > 5 || abs(current.exposureTimeNs - exp) > 500_000L || current.isAfLocked != isLocked) {
                 _telemetry.update {
@@ -1037,24 +1112,20 @@ class VelaCameraEngine(private val context: Context) {
         val jpegSize = activeJpegSize ?: p.jpegSizeDefault
         val mpRaw = rawSize?.let { (it.width.toLong() * it.height.toLong()) / 1_000_000L } ?: 0L
         val mpJpeg = jpegSize?.let { (it.width.toLong() * it.height.toLong()) / 1_000_000L } ?: 0L
+        val targetTag = currentOutputResolution.shortLabel
 
         val badge = when {
-            currentCaptureMode == CaptureMode.PORTRAIT_3X && CameraCapabilities.isNative64MpClass(jpegSize) ->
-                "3x PORTRAIT · ${mpJpeg}MP NATIVE 4:3"
+            currentCaptureMode == CaptureMode.PORTRAIT_3X && sessionUsingRawPrimary ->
+                "${currentFocalPreset.label} PORTRAIT · ${mpRaw}MP RAW → $targetTag"
             currentCaptureMode == CaptureMode.PORTRAIT_3X ->
-                "3x PORTRAIT · ${mpJpeg}MP×4 SR"
+                "${currentFocalPreset.label} PORTRAIT · ${mpJpeg}MP JPEG FALLBACK"
             sessionUsesMaxRes && mpRaw >= 48L -> "${mpRaw}MP MAX RAW"
-            sessionUsesMaxRes && mpJpeg >= 48L -> "${mpJpeg}MP MAX · ${mpRaw}MP RAW"
-            p.diagnostics.supportsRaw && currentFormatMode == FormatMode.MAX_64MP -> "${mpRaw}MP RAW (HAL BINNED)"
-            p.diagnostics.supportsRaw -> "${mpRaw}MP LINEAR DNG"
-            else -> "${mpJpeg}MP NEUTRAL"
+            sessionUsingRawPrimary && mpRaw > 0L -> "${mpRaw}MP RAW → $targetTag MFSR"
+            else -> "${mpJpeg}MP JPEG FALLBACK"
         }
 
         val resLabel = when {
-            currentCaptureMode == CaptureMode.PORTRAIT_3X && jpegSize != null -> "${jpegSize.width}×${jpegSize.height}"
-            currentFormatMode == FormatMode.RAW_DNG && rawSize != null -> "${rawSize.width}×${rawSize.height}"
-            sessionUsesMaxRes && jpegSize != null -> "${jpegSize.width}×${jpegSize.height}"
-            rawSize != null -> "${rawSize.width}×${rawSize.height}"
+            sessionUsingRawPrimary && rawSize != null -> "${rawSize.width}×${rawSize.height}"
             jpegSize != null -> "${jpegSize.width}×${jpegSize.height}"
             else -> "--"
         }

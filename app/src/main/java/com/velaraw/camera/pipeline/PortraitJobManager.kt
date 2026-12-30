@@ -6,12 +6,18 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
-import com.velaraw.camera.camera.GravityOrientationTracker
+import androidx.work.Data
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import com.velaraw.camera.camera.BayerSuperResEngine
+import com.velaraw.camera.camera.CameraOrientation
 import com.velaraw.camera.data.CaptureJobState
 import com.velaraw.camera.data.CapturedPhoto
 import com.velaraw.camera.data.CompanionFormat
 import com.velaraw.camera.data.FocalPreset
 import com.velaraw.camera.data.MediaStoreRepository
+import com.velaraw.camera.data.OutputResolution
 import com.velaraw.camera.data.RenderStageTimings
 import com.velaraw.camera.data.ResolutionClass
 import com.velaraw.camera.diagnostic.PortraitDiagnosticLab
@@ -19,14 +25,10 @@ import com.velaraw.camera.portrait.BokehRenderer
 import com.velaraw.camera.portrait.PortraitDepthEngine
 import com.velaraw.camera.portrait.PortraitSuperResEngine
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -34,22 +36,16 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 import java.util.UUID
 
 /**
- * Application-scoped, crash/recreation-resilient background portrait pipeline.
+ * Application-scoped persistent capture & portrait job coordinator backed by Android 14
+ * foreground WorkManager ([PortraitProcessingWorker]) and disk checkpoints ([PortraitCheckpointStore]).
  *
- * State machine per capture:
+ * State machine:
  *   CAPTURED -> RAW_SAVED -> PROCESSING -> PREVIEW_READY -> FINAL_SAVING -> COMPLETED
  *                                    \--> FAILED -> RETRYING
- *
- * Guarantees:
- * - Shutter stays responsive: caller saves untouched linear `.dng` immediately, hands off JPEG burst
- *   bytes here, and returns immediately while processing runs on a serialized worker (`maxConcurrent = 1`).
- * - Generates a fast ~2–4s portrait preview first (`_PREVIEW.jpg`) and exposes it to the gallery.
- * - Reuses cached Depth Anything V2 + ML Kit inference for the final quality render (zero duplicate inference).
- * - Replaces the temporary preview entry cleanly after verifying the final file is non-empty & decodable.
- * - Adapts working resolution under thermal throttling or low RAM to prevent OOM on Snapdragon 695.
  */
 class PortraitJobManager(
     private val context: Context,
@@ -61,6 +57,10 @@ class PortraitJobManager(
         val baseName: String,
         val state: CaptureJobState,
         val createdMs: Long,
+        val isPortrait: Boolean = true,
+        val useRawMfsr: Boolean = true,
+        val outputResolution: OutputResolution = OutputResolution.SUPER_RES_24MP,
+        val isBacklitScene: Boolean = false,
         val dngUri: Uri? = null,
         val previewUri: Uri? = null,
         val unblurredUri: Uri? = null,
@@ -74,6 +74,7 @@ class PortraitJobManager(
         val alreadyAppliedZoom: Float = 1.0f,
         val captureRotationDegrees: Int = 90,
         val deviceOrientationDegrees: Int = 0,
+        val surfaceRotation: Int = android.view.Surface.ROTATION_0,
         val orientationSourceLabel: String = "TYPE_GRAVITY",
         val orientationFlatFallback: Boolean = false,
         val tapFocusNormX: Float? = null,
@@ -85,6 +86,8 @@ class PortraitJobManager(
         val rawSaveMs: Long = 0L,
         val resolutionClass: ResolutionClass? = null,
         val sourceResolutionLabel: String? = null,
+        val framesMerged: Int = 0,
+        val framesRejected: Int = 0,
         val failureReason: String? = null,
         val attemptCount: Int = 0,
         val timings: RenderStageTimings? = null
@@ -108,10 +111,10 @@ class PortraitJobManager(
                 dateTakenMs = createdMs,
                 iso = iso,
                 exposureTimeNs = exposureTimeNs,
-                apertureLabel = String.format(java.util.Locale.US, "f/%.1f", aperture),
+                apertureLabel = if (isPortrait) String.format(Locale.US, "f/%.1f", aperture) else "f/1.7",
                 focalEquivMm = focalPreset.equivMm,
-                isPortrait = true,
-                isMaxRes = width.toLong() * height.toLong() >= 40_000_000L,
+                isPortrait = isPortrait,
+                isMaxRes = width.toLong() * height.toLong() >= 23_000_000L,
                 jobId = jobId,
                 jobState = state,
                 resolutionClass = resolutionClass,
@@ -122,10 +125,9 @@ class PortraitJobManager(
         }
     }
 
-    private val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val workManager by lazy { WorkManager.getInstance(context) }
     private val renderGate = Semaphore(permits = 1)
     private val jobsLock = Any()
-    private val activeJobHandles = HashMap<String, Job>()
 
     private val ledgerFile = File(context.noBackupFilesDir, "vela_jobs.json")
     private val spoolRootDir = File(context.noBackupFilesDir, "pending_jobs")
@@ -145,6 +147,11 @@ class PortraitJobManager(
         _statusToast.value = null
     }
 
+    fun allocateSpoolDir(jobId: String = UUID.randomUUID().toString()): Pair<String, File> {
+        val dir = File(spoolRootDir, jobId).apply { mkdirs() }
+        return jobId to dir
+    }
+
     fun getCurrentThermalLabel(): String {
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return "Nominal"
         return when (pm.currentThermalStatus) {
@@ -161,7 +168,7 @@ class PortraitJobManager(
     fun ensureRecovered() {
         if (recoveryStarted) return
         recoveryStarted = true
-        managerScope.launch {
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO).launch {
             mediaRepo.cleanupStalePendingEntries()
             val loaded = readLedgerFromDisk()
             if (loaded.isNotEmpty()) {
@@ -169,13 +176,14 @@ class PortraitJobManager(
                 for (rec in loaded) {
                     if (rec.state != CaptureJobState.COMPLETED && rec.state != CaptureJobState.FAILED) {
                         val spoolDir = File(spoolRootDir, rec.jobId)
-                        if (spoolDir.exists() && spoolDir.listFiles()?.isNotEmpty() == true && rec.attemptCount < 2) {
-                            enqueueWorker(rec.jobId)
+                        val hasCheckpoint = PortraitCheckpointStore.mergedRgbFile(context, rec.jobId).exists()
+                        if ((hasCheckpoint || (spoolDir.exists() && !spoolDir.listFiles().isNullOrEmpty())) && rec.attemptCount < 2) {
+                            scheduleWorker(rec.jobId)
                         } else {
                             updateRecord(rec.jobId) {
                                 it.copy(
                                     state = CaptureJobState.FAILED,
-                                    failureReason = "Interrupted before finish — tap Retry if RAW is safe"
+                                    failureReason = "Interrupted before finish — original DNG safe"
                                 )
                             }
                         }
@@ -186,8 +194,76 @@ class PortraitJobManager(
     }
 
     /**
-     * Persists the burst JPEG frames safely to `noBackupFilesDir`, records job state `RAW_SAVED`,
-     * and dispatches serialized background processing returning immediately to keep the shutter fast.
+     * Enqueues a 16MP `RAW_SENSOR` Bayer MFSR capture job (Photo or Portrait) onto Android 14
+     * foreground WorkManager after saving [rawMetadata] into the job spool directory.
+     */
+    suspend fun enqueueRawMfsrJob(
+        jobId: String,
+        baseName: String,
+        spoolDir: File,
+        rawMetadata: BayerSuperResEngine.RawMetadata,
+        isPortrait: Boolean,
+        outputResolution: OutputResolution,
+        isBacklitScene: Boolean,
+        dngUri: Uri?,
+        iso: Int,
+        exposureTimeNs: Long,
+        aperture: Float,
+        focalPreset: FocalPreset,
+        captureRotationDegrees: Int,
+        deviceOrientationDegrees: Int,
+        surfaceRotation: Int,
+        orientationSourceLabel: String,
+        orientationFlatFallback: Boolean,
+        tapFocusNorm: Pair<Float, Float>?,
+        edgeRefinementStrength: Float,
+        saveDepthMap: Boolean,
+        companionFormat: CompanionFormat,
+        captureWallMs: Long,
+        rawSaveMs: Long
+    ): PortraitJobRecord = withContext(Dispatchers.IO) {
+        writeRawMetadataJson(File(spoolDir, "raw_meta.json"), rawMetadata)
+
+        val record = PortraitJobRecord(
+            jobId = jobId,
+            baseName = baseName,
+            state = CaptureJobState.RAW_SAVED,
+            createdMs = System.currentTimeMillis(),
+            isPortrait = isPortrait,
+            useRawMfsr = true,
+            outputResolution = outputResolution,
+            isBacklitScene = isBacklitScene,
+            dngUri = dngUri,
+            iso = iso,
+            exposureTimeNs = exposureTimeNs,
+            aperture = aperture,
+            focalPreset = focalPreset,
+            alreadyAppliedZoom = 1.0f,
+            captureRotationDegrees = captureRotationDegrees,
+            deviceOrientationDegrees = deviceOrientationDegrees,
+            surfaceRotation = surfaceRotation,
+            orientationSourceLabel = orientationSourceLabel,
+            orientationFlatFallback = orientationFlatFallback,
+            tapFocusNormX = tapFocusNorm?.first,
+            tapFocusNormY = tapFocusNorm?.second,
+            edgeRefinementStrength = edgeRefinementStrength,
+            saveDepthMap = saveDepthMap,
+            companionFormat = companionFormat,
+            captureWallMs = captureWallMs,
+            rawSaveMs = rawSaveMs,
+            sourceResolutionLabel = String.format(
+                Locale.US,
+                "%.1fMP RAW_SENSOR (%dx%d)",
+                (rawMetadata.width.toLong() * rawMetadata.height.toLong()) / 1_000_000.0,
+                rawMetadata.width,
+                rawMetadata.height
+            )
+        )
+        registerAndDispatch(record)
+    }
+
+    /**
+     * Fallback enqueue strictly for devices whose HAL cannot expose `RAW_SENSOR`.
      */
     suspend fun enqueuePortraitJob(
         baseName: String,
@@ -209,25 +285,17 @@ class PortraitJobManager(
         captureWallMs: Long,
         rawSaveMs: Long
     ): PortraitJobRecord = withContext(Dispatchers.IO) {
-        val activeCount = _jobs.value.count {
-            it.state == CaptureJobState.RAW_SAVED ||
-                it.state == CaptureJobState.PROCESSING ||
-                it.state == CaptureJobState.PREVIEW_READY ||
-                it.state == CaptureJobState.FINAL_SAVING ||
-                it.state == CaptureJobState.RETRYING
-        }
-        val jobId = UUID.randomUUID().toString()
-        val spoolDir = File(spoolRootDir, jobId)
-        spoolDir.mkdirs()
+        val (jobId, spoolDir) = allocateSpoolDir()
         jpegFrames.take(4).forEachIndexed { idx, bytes ->
             File(spoolDir, "frame_$idx.jpg").writeBytes(bytes)
         }
-
         val record = PortraitJobRecord(
             jobId = jobId,
             baseName = baseName,
-            state = if (activeCount >= MAX_QUEUED_JOBS) CaptureJobState.FAILED else CaptureJobState.RAW_SAVED,
+            state = CaptureJobState.RAW_SAVED,
             createdMs = System.currentTimeMillis(),
+            isPortrait = true,
+            useRawMfsr = false,
             dngUri = dngUri,
             iso = iso,
             exposureTimeNs = exposureTimeNs,
@@ -244,27 +312,26 @@ class PortraitJobManager(
             saveDepthMap = saveDepthMap,
             companionFormat = companionFormat,
             captureWallMs = captureWallMs,
-            rawSaveMs = rawSaveMs,
-            failureReason = if (activeCount >= MAX_QUEUED_JOBS) "Queue full — wait for current render and tap Retry" else null
+            rawSaveMs = rawSaveMs
         )
+        registerAndDispatch(record)
+    }
 
+    private fun registerAndDispatch(record: PortraitJobRecord): PortraitJobRecord {
         synchronized(jobsLock) {
             val next = (listOf(record) + _jobs.value).take(24)
             _jobs.value = next
             writeLedgerToDisk(next)
         }
         record.toCapturedPhoto()?.let { _latestCompletedOrActive.value = it }
-
-        if (activeCount < MAX_QUEUED_JOBS) {
-            enqueueWorker(jobId)
-        }
-        record
+        scheduleWorker(record.jobId)
+        return record
     }
 
     fun retryJob(jobId: String) {
-        val current = _jobs.value.firstOrNull { it.jobId == jobId } ?: return
         val spoolDir = File(spoolRootDir, jobId)
-        if (!spoolDir.exists() || spoolDir.listFiles().isNullOrEmpty()) {
+        val hasCheckpoint = PortraitCheckpointStore.mergedRgbFile(context, jobId).exists()
+        if (!hasCheckpoint && (!spoolDir.exists() || spoolDir.listFiles().isNullOrEmpty())) {
             _statusToast.value = "Source frames cleaned up — original DNG remains in DCIM/VelaRaw"
             return
         }
@@ -274,12 +341,12 @@ class PortraitJobManager(
                 failureReason = null
             )
         }
-        enqueueWorker(jobId)
+        scheduleWorker(jobId)
     }
 
     fun cancelJob(jobId: String) {
-        val handle = synchronized(jobsLock) { activeJobHandles.remove(jobId) }
-        handle?.cancel()
+        runCatching { workManager.cancelUniqueWork("vela_portrait_$jobId") }
+        PortraitCheckpointStore.clearJob(context, jobId)
         depthEngine.clearCacheEntry(jobId)
         updateRecord(jobId) {
             it.copy(
@@ -289,20 +356,48 @@ class PortraitJobManager(
         }
     }
 
-    private fun enqueueWorker(jobId: String) {
-        val job = managerScope.launch {
-            renderGate.withPermit {
-                processSingleJob(jobId)
+    private fun scheduleWorker(jobId: String) {
+        val req = OneTimeWorkRequestBuilder<PortraitProcessingWorker>()
+            .setInputData(
+                Data.Builder()
+                    .putString(PortraitProcessingWorker.KEY_JOB_ID, jobId)
+                    .build()
+            )
+            .addTag("vela_processing")
+            .build()
+        workManager.enqueueUniqueWork(
+            "vela_portrait_$jobId",
+            ExistingWorkPolicy.KEEP,
+            req
+        )
+    }
+
+    /**
+     * Executed by [PortraitProcessingWorker] under Android 14 foreground `dataSync` quota.
+     * Serializes heavy MFSR / depth / bokeh passes and resumes from disk checkpoints if restarted.
+     */
+    suspend fun executeJobWithCheckpoints(
+        jobId: String,
+        onProgress: suspend (String) -> Unit
+    ) {
+        renderGate.withPermit {
+            val rec = _jobs.value.firstOrNull { it.jobId == jobId }
+                ?: readLedgerFromDisk().firstOrNull { it.jobId == jobId }
+                ?: return@withPermit
+            if (rec.useRawMfsr) {
+                executeRawMfsrJob(rec, onProgress)
+            } else {
+                executeLegacyJpegFallbackJob(rec, onProgress)
             }
-        }
-        synchronized(jobsLock) {
-            activeJobHandles[jobId] = job
         }
     }
 
-    private suspend fun processSingleJob(jobId: String) {
+    private suspend fun executeRawMfsrJob(
+        rec: PortraitJobRecord,
+        onProgress: suspend (String) -> Unit
+    ) {
+        val jobId = rec.jobId
         val startWallNs = System.nanoTime()
-        val rec = _jobs.value.firstOrNull { it.jobId == jobId } ?: return
         val spoolDir = File(spoolRootDir, jobId)
         var tempPreviewUri: Uri? = rec.previewUri
 
@@ -314,57 +409,132 @@ class PortraitJobManager(
                     failureReason = null
                 )
             }
-
-            val frames = withContext(Dispatchers.IO) {
-                spoolDir.listFiles()
-                    ?.filter { it.name.startsWith("frame_") && it.name.endsWith(".jpg") }
-                    ?.sortedBy { it.name }
-                    ?.map { it.readBytes() }
-                    ?: emptyList()
-            }
-            if (frames.isEmpty()) {
-                throw IllegalStateException("Buffered source frames missing")
-            }
-
             val budget = resolvePerformanceBudget()
+            val mergedFile = PortraitCheckpointStore.mergedRgbFile(context, jobId)
+
+            // -----------------------------------------------------------------------
+            // CHECKPOINT 1: Sabre-style Bayer MFSR (16MP RAW -> 16MP / 24MP / 32MP)
+            // Skipped immediately if checkpoint already exists after a worker restart!
+            // -----------------------------------------------------------------------
+            var header = if (mergedFile.exists()) BayerSuperResEngine.readCheckpointHeader(mergedFile) else null
+            if (header == null) {
+                onProgress("Merging ${rec.outputResolution.shortLabel} Bayer super-resolution...")
+                val meta = readRawMetadataJson(File(spoolDir, "raw_meta.json"))
+                    ?: throw IllegalStateException("Missing RAW metadata for MFSR")
+                val rawFiles = withContext(Dispatchers.IO) {
+                    spoolDir.listFiles()
+                        ?.filter { it.name.startsWith("raw_") && it.name.endsWith(".bin") }
+                        ?.sortedBy { it.name.removePrefix("raw_").removeSuffix(".bin").toIntOrNull() ?: 0 }
+                        ?: emptyList()
+                }
+                if (rawFiles.isEmpty()) {
+                    throw IllegalStateException("Spooled RAW_SENSOR burst missing")
+                }
+                val outcome = BayerSuperResEngine.processBurstToCheckpoint(
+                    rawFrameFiles = rawFiles,
+                    meta = meta,
+                    outputResolution = rec.outputResolution,
+                    rotationDegrees = rec.captureRotationDegrees,
+                    checkpointFile = mergedFile,
+                    isBacklitScene = rec.isBacklitScene
+                )
+                header = outcome.header
+            }
+
+            val srcLabel = String.format(
+                Locale.US,
+                "%.1fMP RAW_SENSOR %dx%d",
+                (header.sourceWidth.toLong() * header.sourceHeight.toLong()) / 1_000_000.0,
+                header.sourceWidth,
+                header.sourceHeight
+            )
+
+            // Non-portrait Photo mode: save full 16MP/24MP/32MP neutral companion JPEG directly!
+            if (!rec.isPortrait) {
+                onProgress("Saving ${rec.outputResolution.shortLabel} neutral photo...")
+                val cropRect = BayerSuperResEngine.computeFocalCropRect(header.width, header.height, rec.focalPreset)
+                val finalBmp = BayerSuperResEngine.decodeCropFromCheckpoint(mergedFile, header, cropRect)
+                try {
+                    val tEnc0 = System.nanoTime()
+                    val saved = mediaRepo.saveNeutralBitmapWithResult(
+                        baseName = rec.baseName,
+                        bitmap = finalBmp,
+                        format = rec.companionFormat,
+                        iso = rec.iso,
+                        exposureTimeNs = rec.exposureTimeNs,
+                        aperture = 1.7f,
+                        focalEquivMm = rec.focalPreset.equivMm,
+                        orientationDegrees = 0
+                    )
+                    val encMs = ((System.nanoTime() - tEnc0) / 1_000_000L).coerceAtLeast(1L)
+                    val uri = saved.uri ?: throw IllegalStateException(saved.error ?: "Photo save failed")
+                    val totalMs = ((System.nanoTime() - startWallNs) / 1_000_000L).coerceAtLeast(1L)
+                    val fw = finalBmp.width
+                    val fh = finalBmp.height
+                    updateRecord(jobId) {
+                        it.copy(
+                            state = CaptureJobState.COMPLETED,
+                            previewUri = uri,
+                            width = fw,
+                            height = fh,
+                            resolutionClass = header.resolutionClass,
+                            sourceResolutionLabel = srcLabel,
+                            framesMerged = header.framesMerged,
+                            framesRejected = header.framesRejected,
+                            timings = RenderStageTimings(
+                                captureMs = rec.captureWallMs,
+                                rawSaveMs = rec.rawSaveMs,
+                                srMergeMs = header.srMergeMs,
+                                encodeAndSaveMs = encMs,
+                                totalFinalMs = totalMs,
+                                thermalStatusLabel = budget.thermalLabel,
+                                framesMerged = header.framesMerged,
+                                framesRejected = header.framesRejected
+                            )
+                        )
+                    }
+                    _statusToast.value = "${rec.outputResolution.shortLabel} saved (${header.framesMerged} merged)"
+                } finally {
+                    if (!finalBmp.isRecycled) finalBmp.recycle()
+                }
+                withContext(Dispatchers.IO) { spoolDir.deleteRecursively() }
+                return
+            }
+
+            // -----------------------------------------------------------------------
+            // PORTRAIT MODE: crop 2x / 3x from full MFSR canvas BEFORE depth & bokeh
+            // -----------------------------------------------------------------------
+            val cropRect = BayerSuperResEngine.computeFocalCropRect(header.width, header.height, rec.focalPreset)
             val tapFocus = if (rec.tapFocusNormX != null && rec.tapFocusNormY != null) {
                 rec.tapFocusNormX to rec.tapFocusNormY
             } else null
 
-            // =========================================================================
-            // PHASE 1: FAST PREVIEW (target ~2–4s) — single-frame ROI + cached depth
-            // =========================================================================
-            val previewPair = PortraitSuperResEngine.extractFastPreviewBitmap(
-                jpegBytes = frames.first(),
-                expectedCaptureRotationDegrees = rec.captureRotationDegrees,
-                focalPreset = rec.focalPreset,
-                alreadyAppliedZoom = rec.alreadyAppliedZoom,
-                maxLongEdge = 960
-            ) ?: throw IllegalStateException("Unable to decode preview ROI")
-
-            val previewSource = previewPair.first
+            // CHECKPOINT 2 & 3: Depth Anything V2 + ML Kit guided alpha matte (~1024–1280px work buffer)
+            var depthResult = PortraitCheckpointStore.loadDepthAndMatte(context, jobId)
+            val fastPreviewSrc = BayerSuperResEngine.decodeCropFromCheckpoint(mergedFile, header, cropRect, maxLongEdge = 960)
             var previewBokeh: Bitmap? = null
-            var depthResult: PortraitDepthEngine.DepthResult? = null
             try {
-                // Compute neural Depth Anything V2 + ML Kit matte ONCE and cache under jobId!
-                depthResult = depthEngine.computeDepthMap(
-                    source = previewSource,
-                    edgeRefinementStrength = rec.edgeRefinementStrength,
-                    maxWorkEdge = budget.maxWorkEdge,
-                    fStop = rec.aperture,
-                    tapFocusNorm = tapFocus,
-                    rotationDegrees = 0, // previewSource is ALREADY upright from gravity/EXIF transform
-                    cacheKey = jobId,
-                    depthInputLongEdge = budget.depthInputLongEdge
-                )
+                if (depthResult == null) {
+                    onProgress("Running depth & hair segmentation...")
+                    depthResult = depthEngine.computeDepthMap(
+                        source = fastPreviewSrc,
+                        edgeRefinementStrength = rec.edgeRefinementStrength,
+                        maxWorkEdge = budget.maxWorkEdge,
+                        fStop = rec.aperture,
+                        tapFocusNorm = tapFocus,
+                        rotationDegrees = 0, // Checkpoint already upright via single CameraOrientation pass!
+                        cacheKey = jobId,
+                        depthInputLongEdge = budget.depthInputLongEdge
+                    )
+                    PortraitCheckpointStore.saveDepthAndMatte(context, jobId, depthResult)
+                }
 
                 previewBokeh = BokehRenderer.renderFastPreviewBokeh(
-                    source = previewSource,
+                    source = fastPreviewSrc,
                     depth = depthResult,
                     fStop = rec.aperture,
                     focalDepth = depthResult.focalDepth
                 )
-
                 val prevSave = mediaRepo.saveFastPreviewJpeg(
                     baseName = rec.baseName,
                     bitmap = previewBokeh,
@@ -385,64 +555,50 @@ class PortraitJobManager(
                             previewUri = prevSave.uri,
                             width = pw,
                             height = ph,
+                            resolutionClass = header.resolutionClass,
+                            sourceResolutionLabel = srcLabel,
+                            framesMerged = header.framesMerged,
+                            framesRejected = header.framesRejected,
                             timings = RenderStageTimings(
                                 captureMs = rec.captureWallMs,
                                 rawSaveMs = rec.rawSaveMs,
+                                srMergeMs = header.srMergeMs,
                                 depthInferenceMs = dr.depthInferenceMs,
                                 segmentationMs = dr.segmentationMs,
                                 guidedFilterMs = dr.guidedFilterMs,
                                 cocMs = dr.cocMs,
                                 previewReadyMs = previewReadyMs,
                                 thermalStatusLabel = budget.thermalLabel,
-                                depthBackendLabel = dr.backendLabel
+                                depthBackendLabel = dr.backendLabel,
+                                framesMerged = header.framesMerged,
+                                framesRejected = header.framesRejected
                             )
                         )
                     }
-                    _statusToast.value = "Portrait preview ready (${String.format(java.util.Locale.US, "%.1f", previewReadyMs / 1000f)}s) · Rendering final..."
+                    _statusToast.value = "Preview ready (${String.format(Locale.US, "%.1f", previewReadyMs / 1000f)}s) · Rendering final..."
                 }
             } finally {
                 if (previewBokeh != null && !previewBokeh.isRecycled) previewBokeh.recycle()
-                if (!previewSource.isRecycled) previewSource.recycle()
+                if (!fastPreviewSrc.isRecycled) fastPreviewSrc.recycle()
             }
 
-            // =========================================================================
-            // PHASE 2: FINAL QUALITY RENDER (reuses cached neural depth & matte!)
-            // =========================================================================
+            // Final tiled bokeh render directly at cropped MFSR resolution (no empty upscaling!)
+            onProgress("Rendering final ${rec.focalPreset.label} portrait bokeh...")
             updateRecord(jobId) { it.copy(state = CaptureJobState.FINAL_SAVING) }
 
-            val srResult = PortraitSuperResEngine.buildSuperResRoi(
-                jpegFrames = frames,
-                expectedCaptureRotationDegrees = rec.captureRotationDegrees,
-                focalPreset = rec.focalPreset,
-                alreadyAppliedZoom = rec.alreadyAppliedZoom,
-                maxIntermediateLongEdge = budget.maxIntermediateEdge
-            )
-            val srBitmap = srResult.srRoiBitmap
+            val crispPortrait = BayerSuperResEngine.decodeCropFromCheckpoint(mergedFile, header, cropRect)
             var finalBokeh: Bitmap? = null
             try {
-                // Reuses cached depth & matte under jobId (ZERO duplicate ONNX/ML Kit inference!).
-                val finalDepth = depthEngine.computeDepthMap(
-                    source = srBitmap,
-                    edgeRefinementStrength = rec.edgeRefinementStrength,
-                    maxWorkEdge = budget.maxWorkEdge,
-                    fStop = rec.aperture,
-                    tapFocusNorm = tapFocus,
-                    rotationDegrees = 0,
-                    cacheKey = jobId,
-                    depthInputLongEdge = budget.depthInputLongEdge
-                )
-
                 var savedDepthUri: Uri? = null
                 if (rec.saveDepthMap) {
-                    val depthBmp = finalDepth.toGrayscaleBitmap()
+                    val depthBmp = depthResult.toGrayscaleBitmap()
                     savedDepthUri = mediaRepo.saveDepthMapPng(rec.baseName, depthBmp)
                     depthBmp.recycle()
                 }
 
-                // Save upright calibrated unblurred companion (_FLAT) for Before/After + live AGSL refocus.
                 val flatSave = mediaRepo.saveNeutralBitmapWithResult(
                     baseName = "${rec.baseName}_FLAT",
-                    bitmap = srBitmap,
+                    bitmap = crispPortrait,
                     format = rec.companionFormat,
                     iso = rec.iso,
                     exposureTimeNs = rec.exposureTimeNs,
@@ -453,10 +609,10 @@ class PortraitJobManager(
 
                 val tBokeh0 = System.nanoTime()
                 finalBokeh = BokehRenderer.renderPortraitFullQuality(
-                    sharpSource = srBitmap,
-                    depth = finalDepth,
+                    sharpSource = crispPortrait,
+                    depth = depthResult,
                     fStop = rec.aperture,
-                    focalDepth = finalDepth.focalDepth,
+                    focalDepth = depthResult.focalDepth,
                     maxBokehEdge = budget.maxBokehEdge
                 )
                 val bokehMs = ((System.nanoTime() - tBokeh0) / 1_000_000L).coerceAtLeast(1L)
@@ -477,8 +633,6 @@ class PortraitJobManager(
                 val finalUri = finalSave.uri ?: throw IllegalStateException(
                     finalSave.error ?: "Failed to verify final portrait file"
                 )
-
-                // Replace temporary preview URI cleanly (zero duplicate gallery entries).
                 if (tempPreviewUri != null && tempPreviewUri != finalUri) {
                     mediaRepo.deleteUri(tempPreviewUri)
                 }
@@ -488,34 +642,36 @@ class PortraitJobManager(
                 val timings = RenderStageTimings(
                     captureMs = rec.captureWallMs,
                     rawSaveMs = rec.rawSaveMs,
-                    srMergeMs = srResult.srMergeMs,
-                    depthInferenceMs = finalDepth.depthInferenceMs,
-                    segmentationMs = finalDepth.segmentationMs,
-                    guidedFilterMs = finalDepth.guidedFilterMs,
-                    cocMs = finalDepth.cocMs,
+                    srMergeMs = header.srMergeMs,
+                    depthInferenceMs = depthResult.depthInferenceMs,
+                    segmentationMs = depthResult.segmentationMs,
+                    guidedFilterMs = depthResult.guidedFilterMs,
+                    cocMs = depthResult.cocMs,
                     previewReadyMs = prevReadyMs,
                     bokehRenderMs = bokehMs,
                     encodeAndSaveMs = encMs,
                     totalFinalMs = totalFinalMs,
                     thermalStatusLabel = budget.thermalLabel,
-                    depthBackendLabel = finalDepth.backendLabel
+                    depthBackendLabel = depthResult.backendLabel,
+                    framesMerged = header.framesMerged,
+                    framesRejected = header.framesRejected
                 )
 
-                val orientSummary = "${GravityOrientationTracker.orientationName(rec.deviceOrientationDegrees)} · " +
+                val orientSummary = "${CameraOrientation.surfaceRotationLabel(rec.surfaceRotation)} · " +
                     "camRot=${rec.captureRotationDegrees}° (${rec.orientationSourceLabel}" +
                     if (rec.orientationFlatFallback) ", flat-hold)" else ")"
 
-                // Populate developer-only Portrait Diagnostic Lab (9 views + legacy A/B compare).
+                val diagSourceLabel = "$srcLabel · ${header.framesMerged} merged / ${header.framesRejected} rejected"
                 PortraitDiagnosticLab.recordSnapshot(
                     jobId = jobId,
                     displayName = rec.baseName,
-                    sharpSource = srBitmap,
+                    sharpSource = crispPortrait,
                     finalBokeh = finalBokeh,
-                    depth = finalDepth,
-                    resolutionClass = srResult.resolutionClass,
-                    sourceResolutionLabel = srResult.sourceResolutionLabel,
-                    framesMerged = srResult.framesMerged,
-                    fallbackReason = srResult.fallbackReason,
+                    depth = depthResult,
+                    resolutionClass = header.resolutionClass,
+                    sourceResolutionLabel = diagSourceLabel,
+                    framesMerged = header.framesMerged,
+                    fallbackReason = if (header.framesRejected > 0) "${header.framesRejected} frame(s) rejected for motion/blur" else null,
                     appliedAperture = rec.aperture,
                     orientationSummary = orientSummary,
                     timings = timings
@@ -531,20 +687,153 @@ class PortraitJobManager(
                         depthUri = savedDepthUri,
                         width = fw,
                         height = fh,
-                        resolutionClass = srResult.resolutionClass,
-                        sourceResolutionLabel = srResult.sourceResolutionLabel,
+                        resolutionClass = header.resolutionClass,
+                        sourceResolutionLabel = diagSourceLabel,
+                        framesMerged = header.framesMerged,
+                        framesRejected = header.framesRejected,
                         failureReason = null,
                         timings = timings
                     )
                 }
 
-                // Clean up temporary burst frames & inference cache once final file is verified!
                 withContext(Dispatchers.IO) { spoolDir.deleteRecursively() }
                 depthEngine.clearCacheEntry(jobId)
+                _statusToast.value = "${rec.focalPreset.label} Portrait saved · ${header.framesMerged} RAW merged (${String.format(Locale.US, "%.1fs", totalFinalMs / 1000f)})"
+            } finally {
+                if (finalBokeh != null && !finalBokeh.isRecycled) finalBokeh.recycle()
+                if (!crispPortrait.isRecycled) crispPortrait.recycle()
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val msg = t.message ?: t.javaClass.simpleName
+            updateRecord(jobId) {
+                it.copy(state = CaptureJobState.FAILED, failureReason = msg)
+            }
+            _statusToast.value = "Render failed: $msg (DNG safe)"
+            throw t
+        }
+    }
 
-                val resTag = srResult.resolutionClass.badge
-                val sec = String.format(java.util.Locale.US, "%.1fs", totalFinalMs / 1000f)
-                _statusToast.value = "Portrait saved · $resTag ($sec)"
+    private suspend fun executeLegacyJpegFallbackJob(
+        rec: PortraitJobRecord,
+        onProgress: suspend (String) -> Unit
+    ) {
+        val jobId = rec.jobId
+        val startWallNs = System.nanoTime()
+        val spoolDir = File(spoolRootDir, jobId)
+        var tempPreviewUri: Uri? = rec.previewUri
+
+        try {
+            updateRecord(jobId) {
+                it.copy(state = CaptureJobState.PROCESSING, attemptCount = it.attemptCount + 1, failureReason = null)
+            }
+            onProgress("Processing portrait (JPEG fallback)...")
+            val frames = withContext(Dispatchers.IO) {
+                spoolDir.listFiles()
+                    ?.filter { it.name.startsWith("frame_") && it.name.endsWith(".jpg") }
+                    ?.sortedBy { it.name }
+                    ?.map { it.readBytes() }
+                    ?: emptyList()
+            }
+            if (frames.isEmpty()) throw IllegalStateException("Buffered JPEG fallback frames missing")
+
+            val budget = resolvePerformanceBudget()
+            val tapFocus = if (rec.tapFocusNormX != null && rec.tapFocusNormY != null) {
+                rec.tapFocusNormX to rec.tapFocusNormY
+            } else null
+
+            val srResult = PortraitSuperResEngine.buildSuperResRoi(
+                jpegFrames = frames,
+                expectedCaptureRotationDegrees = rec.captureRotationDegrees,
+                focalPreset = rec.focalPreset,
+                alreadyAppliedZoom = rec.alreadyAppliedZoom,
+                maxIntermediateLongEdge = budget.maxIntermediateEdge
+            )
+            val srBitmap = srResult.srRoiBitmap
+            var finalBokeh: Bitmap? = null
+            try {
+                var depthResult = PortraitCheckpointStore.loadDepthAndMatte(context, jobId)
+                if (depthResult == null) {
+                    depthResult = depthEngine.computeDepthMap(
+                        source = srBitmap,
+                        edgeRefinementStrength = rec.edgeRefinementStrength,
+                        maxWorkEdge = budget.maxWorkEdge,
+                        fStop = rec.aperture,
+                        tapFocusNorm = tapFocus,
+                        rotationDegrees = 0,
+                        cacheKey = jobId,
+                        depthInputLongEdge = budget.depthInputLongEdge
+                    )
+                    PortraitCheckpointStore.saveDepthAndMatte(context, jobId, depthResult)
+                }
+
+                var savedDepthUri: Uri? = null
+                if (rec.saveDepthMap) {
+                    val depthBmp = depthResult.toGrayscaleBitmap()
+                    savedDepthUri = mediaRepo.saveDepthMapPng(rec.baseName, depthBmp)
+                    depthBmp.recycle()
+                }
+                val flatSave = mediaRepo.saveNeutralBitmapWithResult(
+                    baseName = "${rec.baseName}_FLAT",
+                    bitmap = srBitmap,
+                    format = rec.companionFormat,
+                    iso = rec.iso,
+                    exposureTimeNs = rec.exposureTimeNs,
+                    aperture = 1.7f,
+                    focalEquivMm = rec.focalPreset.equivMm,
+                    orientationDegrees = 0
+                )
+                finalBokeh = BokehRenderer.renderPortraitFullQuality(
+                    sharpSource = srBitmap,
+                    depth = depthResult,
+                    fStop = rec.aperture,
+                    focalDepth = depthResult.focalDepth,
+                    maxBokehEdge = budget.maxBokehEdge
+                )
+                val finalSave = mediaRepo.saveNeutralBitmapWithResult(
+                    baseName = rec.baseName,
+                    bitmap = finalBokeh,
+                    format = rec.companionFormat,
+                    iso = rec.iso,
+                    exposureTimeNs = rec.exposureTimeNs,
+                    aperture = rec.aperture,
+                    focalEquivMm = rec.focalPreset.equivMm,
+                    orientationDegrees = 0
+                )
+                val finalUri = finalSave.uri ?: throw IllegalStateException(finalSave.error ?: "Save failed")
+                if (tempPreviewUri != null && tempPreviewUri != finalUri) mediaRepo.deleteUri(tempPreviewUri)
+                val totalFinalMs = ((System.nanoTime() - startWallNs) / 1_000_000L).coerceAtLeast(1L)
+                val fw = finalBokeh.width
+                val fh = finalBokeh.height
+                updateRecord(jobId) {
+                    it.copy(
+                        state = CaptureJobState.COMPLETED,
+                        previewUri = finalUri,
+                        unblurredUri = flatSave.uri,
+                        depthUri = savedDepthUri,
+                        width = fw,
+                        height = fh,
+                        resolutionClass = srResult.resolutionClass,
+                        sourceResolutionLabel = srResult.sourceResolutionLabel,
+                        framesMerged = srResult.framesMerged,
+                        timings = RenderStageTimings(
+                            captureMs = rec.captureWallMs,
+                            rawSaveMs = rec.rawSaveMs,
+                            srMergeMs = srResult.srMergeMs,
+                            depthInferenceMs = depthResult.depthInferenceMs,
+                            segmentationMs = depthResult.segmentationMs,
+                            guidedFilterMs = depthResult.guidedFilterMs,
+                            cocMs = depthResult.cocMs,
+                            totalFinalMs = totalFinalMs,
+                            thermalStatusLabel = budget.thermalLabel,
+                            depthBackendLabel = depthResult.backendLabel,
+                            framesMerged = srResult.framesMerged
+                        )
+                    )
+                }
+                withContext(Dispatchers.IO) { spoolDir.deleteRecursively() }
+                depthEngine.clearCacheEntry(jobId)
             } finally {
                 if (finalBokeh != null && !finalBokeh.isRecycled) finalBokeh.recycle()
                 if (!srBitmap.isRecycled) srBitmap.recycle()
@@ -552,16 +841,8 @@ class PortraitJobManager(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            val msg = t.message ?: t.javaClass.simpleName
-            updateRecord(jobId) {
-                it.copy(
-                    state = CaptureJobState.FAILED,
-                    failureReason = msg
-                )
-            }
-            _statusToast.value = "Portrait failed: $msg (DNG safe)"
-        } finally {
-            synchronized(jobsLock) { activeJobHandles.remove(jobId) }
+            updateRecord(jobId) { it.copy(state = CaptureJobState.FAILED, failureReason = t.message ?: t.javaClass.simpleName) }
+            throw t
         }
     }
 
@@ -586,21 +867,9 @@ class PortraitJobManager(
         val lowRam = memInfo.lowMemory || availMb in 1..650
 
         return if (isWarm || lowRam) {
-            PerfBudget(
-                maxWorkEdge = 864,
-                depthInputLongEdge = 280,
-                maxIntermediateEdge = 2304,
-                maxBokehEdge = 1280,
-                thermalLabel = if (isWarm) "$thermalLabel (throttled)" else "Low RAM"
-            )
+            PerfBudget(1024, 280, 2304, 1280, if (isWarm) "$thermalLabel (throttled)" else "Low RAM")
         } else {
-            PerfBudget(
-                maxWorkEdge = 1024,
-                depthInputLongEdge = 350,
-                maxIntermediateEdge = 3082,
-                maxBokehEdge = 1600,
-                thermalLabel = thermalLabel
-            )
+            PerfBudget(1152, 350, 3082, 1600, thermalLabel)
         }
     }
 
@@ -625,6 +894,38 @@ class PortraitJobManager(
         }
     }
 
+    private fun writeRawMetadataJson(file: File, m: BayerSuperResEngine.RawMetadata) {
+        val obj = JSONObject().apply {
+            put("width", m.width)
+            put("height", m.height)
+            put("rowStrideBytes", m.rowStrideBytes)
+            put("cfaPattern", m.cfaPattern)
+            put("whiteLevel", m.whiteLevel.toDouble())
+            put("blackLevel", JSONArray().apply { m.blackLevel.forEach { put(it.toDouble()) } })
+            put("wbGains", JSONArray().apply { m.wbGains.forEach { put(it.toDouble()) } })
+            put("ccm", JSONArray().apply { m.ccm.forEach { put(it.toDouble()) } })
+        }
+        file.writeText(obj.toString())
+    }
+
+    private fun readRawMetadataJson(file: File): BayerSuperResEngine.RawMetadata? = runCatching {
+        if (!file.exists()) return null
+        val o = JSONObject(file.readText())
+        val blArr = o.getJSONArray("blackLevel")
+        val wbArr = o.getJSONArray("wbGains")
+        val ccmArr = o.getJSONArray("ccm")
+        BayerSuperResEngine.RawMetadata(
+            width = o.getInt("width"),
+            height = o.getInt("height"),
+            rowStrideBytes = o.getInt("rowStrideBytes"),
+            cfaPattern = o.getInt("cfaPattern"),
+            blackLevel = FloatArray(4) { blArr.getDouble(it).toFloat() },
+            whiteLevel = o.getDouble("whiteLevel").toFloat(),
+            wbGains = FloatArray(4) { wbArr.getDouble(it).toFloat() },
+            ccm = FloatArray(9) { ccmArr.getDouble(it).toFloat() }
+        )
+    }.getOrNull()
+
     private fun writeLedgerToDisk(list: List<PortraitJobRecord>) {
         runCatching {
             val arr = JSONArray()
@@ -634,6 +935,10 @@ class PortraitJobManager(
                     put("baseName", r.baseName)
                     put("state", r.state.name)
                     put("createdMs", r.createdMs)
+                    put("isPortrait", r.isPortrait)
+                    put("useRawMfsr", r.useRawMfsr)
+                    put("outputResolution", r.outputResolution.name)
+                    put("isBacklitScene", r.isBacklitScene)
                     r.dngUri?.let { put("dngUri", it.toString()) }
                     r.previewUri?.let { put("previewUri", it.toString()) }
                     r.unblurredUri?.let { put("unblurredUri", it.toString()) }
@@ -647,6 +952,7 @@ class PortraitJobManager(
                     put("alreadyAppliedZoom", r.alreadyAppliedZoom.toDouble())
                     put("captureRotationDegrees", r.captureRotationDegrees)
                     put("deviceOrientationDegrees", r.deviceOrientationDegrees)
+                    put("surfaceRotation", r.surfaceRotation)
                     put("orientationSourceLabel", r.orientationSourceLabel)
                     put("orientationFlatFallback", r.orientationFlatFallback)
                     r.tapFocusNormX?.let { put("tapFocusNormX", it.toDouble()) }
@@ -658,6 +964,8 @@ class PortraitJobManager(
                     put("rawSaveMs", r.rawSaveMs)
                     r.resolutionClass?.let { put("resolutionClass", it.name) }
                     r.sourceResolutionLabel?.let { put("sourceResolutionLabel", it) }
+                    put("framesMerged", r.framesMerged)
+                    put("framesRejected", r.framesRejected)
                     r.failureReason?.let { put("failureReason", it) }
                     put("attemptCount", r.attemptCount)
                 }
@@ -678,12 +986,10 @@ class PortraitJobManager(
         val out = ArrayList<PortraitJobRecord>(arr.length())
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
-            val state = runCatching { CaptureJobState.valueOf(o.getString("state")) }
-                .getOrDefault(CaptureJobState.FAILED)
-            val focal = runCatching { FocalPreset.valueOf(o.optString("focalPreset", FocalPreset.PORTRAIT_3X.name)) }
-                .getOrDefault(FocalPreset.PORTRAIT_3X)
-            val fmt = runCatching { CompanionFormat.valueOf(o.optString("companionFormat", CompanionFormat.JPEG_100.name)) }
-                .getOrDefault(CompanionFormat.JPEG_100)
+            val state = runCatching { CaptureJobState.valueOf(o.getString("state")) }.getOrDefault(CaptureJobState.FAILED)
+            val focal = runCatching { FocalPreset.valueOf(o.optString("focalPreset", FocalPreset.PORTRAIT_3X.name)) }.getOrDefault(FocalPreset.PORTRAIT_3X)
+            val fmt = runCatching { CompanionFormat.valueOf(o.optString("companionFormat", CompanionFormat.JPEG_100.name)) }.getOrDefault(CompanionFormat.JPEG_100)
+            val outRes = runCatching { OutputResolution.valueOf(o.optString("outputResolution", OutputResolution.SUPER_RES_24MP.name)) }.getOrDefault(OutputResolution.SUPER_RES_24MP)
             val resClass = if (o.has("resolutionClass")) {
                 runCatching { ResolutionClass.valueOf(o.getString("resolutionClass")) }.getOrNull()
             } else null
@@ -694,6 +1000,10 @@ class PortraitJobManager(
                     baseName = o.getString("baseName"),
                     state = state,
                     createdMs = o.optLong("createdMs", System.currentTimeMillis()),
+                    isPortrait = o.optBoolean("isPortrait", true),
+                    useRawMfsr = o.optBoolean("useRawMfsr", false),
+                    outputResolution = outRes,
+                    isBacklitScene = o.optBoolean("isBacklitScene", false),
                     dngUri = o.optString("dngUri").takeIf { it.isNotBlank() }?.let(Uri::parse),
                     previewUri = o.optString("previewUri").takeIf { it.isNotBlank() }?.let(Uri::parse),
                     unblurredUri = o.optString("unblurredUri").takeIf { it.isNotBlank() }?.let(Uri::parse),
@@ -707,6 +1017,7 @@ class PortraitJobManager(
                     alreadyAppliedZoom = o.optDouble("alreadyAppliedZoom", 1.0).toFloat(),
                     captureRotationDegrees = o.optInt("captureRotationDegrees", 90),
                     deviceOrientationDegrees = o.optInt("deviceOrientationDegrees", 0),
+                    surfaceRotation = o.optInt("surfaceRotation", android.view.Surface.ROTATION_0),
                     orientationSourceLabel = o.optString("orientationSourceLabel", "TYPE_GRAVITY"),
                     orientationFlatFallback = o.optBoolean("orientationFlatFallback", false),
                     tapFocusNormX = if (o.has("tapFocusNormX")) o.optDouble("tapFocusNormX").toFloat() else null,
@@ -718,6 +1029,8 @@ class PortraitJobManager(
                     rawSaveMs = o.optLong("rawSaveMs", 0L),
                     resolutionClass = resClass,
                     sourceResolutionLabel = o.optString("sourceResolutionLabel").takeIf { it.isNotBlank() },
+                    framesMerged = o.optInt("framesMerged", 0),
+                    framesRejected = o.optInt("framesRejected", 0),
                     failureReason = o.optString("failureReason").takeIf { it.isNotBlank() },
                     attemptCount = o.optInt("attemptCount", 0)
                 )
@@ -725,8 +1038,4 @@ class PortraitJobManager(
         }
         out
     }.getOrDefault(emptyList())
-
-    companion object {
-        private const val MAX_QUEUED_JOBS = 6
-    }
 }

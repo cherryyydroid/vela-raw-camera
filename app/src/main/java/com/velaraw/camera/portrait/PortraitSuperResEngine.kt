@@ -86,17 +86,12 @@ object PortraitSuperResEngine {
             )
         }.getOrDefault(ExifInterface.ORIENTATION_UNDEFINED)
 
-        val normExpected = ((expectedCaptureRotationDegrees % 360) + 360) % 360
-        val rotationDegrees = when (exifOrientation) {
-            ExifInterface.ORIENTATION_ROTATE_90, ExifInterface.ORIENTATION_TRANSPOSE -> 90
-            ExifInterface.ORIENTATION_ROTATE_180 -> 180
-            ExifInterface.ORIENTATION_ROTATE_270, ExifInterface.ORIENTATION_TRANSVERSE -> 270
-            ExifInterface.ORIENTATION_UNDEFINED -> {
-                // Only rotate if HAL left raw landscape pixels without EXIF tag for a 90/270 capture.
-                if (rawW > rawH && (normExpected == 90 || normExpected == 270)) normExpected else 0
-            }
-            else -> 0 // ORIENTATION_NORMAL: HAL already rotated pixels physically.
-        }
+        val rotationDegrees = com.velaraw.camera.camera.CameraOrientation.resolveFallbackJpegRotation(
+            exifOrientation = exifOrientation,
+            expectedSpecRotationDegrees = expectedCaptureRotationDegrees,
+            rawWidth = rawW,
+            rawHeight = rawH
+        )
 
         val orientedW = if (rotationDegrees == 90 || rotationDegrees == 270) rawH else rawW
         val orientedH = if (rotationDegrees == 90 || rotationDegrees == 270) rawW else rawH

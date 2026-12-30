@@ -186,20 +186,50 @@ object ExposureEngine {
     }
 
     /**
-     * Computes gentle downward EV bias when meaningful highlights clip, ignoring insignificant
-     * specular pinpoints and guarding subject midtones so portraits never look dim.
+     * Face-weighted backlit exposure compensation:
+     * - Ignores bright overcast sky edges when computing negative highlight protection so faces
+     *   are NOT dragged 0.5–0.7 EV dark.
+     * - Applies negative clipping bias ONLY when meaningful clipping occurs OUTSIDE the top sky band.
+     * - Lifts backlit portrait faces gently (+0.33 to +0.50 EV) when sky is bright and subject is dim.
      */
     fun computeSmartHighlightBiasEv(stats: com.velaraw.camera.data.SceneLuminanceStats): Float {
-        // Ignore tiny specular pinpoints (sun glints on metal/water) when overall clipping is negligible.
-        val significantClip = (stats.clippingFraction - stats.specularFraction * 0.5f).coerceAtLeast(0f)
-        if (significantClip <= 0.015f) {
-            // Very dim midtones with zero clipping -> tiny lift only if shadows aren't blown.
-            return if (stats.p50 < 0.28f && stats.p99 < 0.85f) 0.20f else 0f
+        val significantNonSkyClip = (stats.nonSkyClippingFraction - stats.specularFraction * 0.4f).coerceAtLeast(0f)
+        val isBacklitOvercast = stats.skyP90 > 0.80f && stats.subjectMidtoneP50 < 0.38f
+
+        if (isBacklitOvercast && significantNonSkyClip <= 0.035f) {
+            val deficit = ((0.40f - stats.subjectMidtoneP50) / 0.22f).coerceIn(0f, 1f)
+            return (0.28f + deficit * 0.27f).coerceIn(0.28f, 0.55f)
         }
-        val excess = ((significantClip - 0.015f) / 0.065f).coerceIn(0f, 1f)
-        val rawBias = -(0.18f + excess * 0.49f).coerceAtMost(0.67f)
-        // Guard against crushing midtones / making subjects look dim in strong backlight.
-        return if (stats.p50 < 0.30f) rawBias.coerceAtLeast(-0.33f) else rawBias
+        if (significantNonSkyClip <= 0.025f) {
+            return if (stats.subjectMidtoneP50 < 0.30f && stats.p99 < 0.88f) 0.25f else 0f
+        }
+        val excess = ((significantNonSkyClip - 0.025f) / 0.075f).coerceIn(0f, 1f)
+        val rawBias = -(0.16f + excess * 0.34f).coerceAtMost(0.50f)
+        // Guard portrait faces / dark midtones from being pulled dim.
+        return if (stats.hasFaceLock || stats.subjectMidtoneP50 < 0.34f) {
+            rawBias.coerceAtLeast(-0.20f)
+        } else {
+            rawBias
+        }
+    }
+
+    /**
+     * Subject-weighted lower-center metering region excluding the top ~28% sky band so bright
+     * overcast skies do not crush portraits when hardware face detection has not locked yet.
+     */
+    fun buildPortraitSubjectMeteringRect(
+        activeArray: Rect,
+        sensorOrientation: Int
+    ): Array<MeteringRectangle> {
+        // Center of lower-middle portrait band (upright normX=0.50, normY=0.58)
+        val (sx, sy) = CameraOrientation.viewfinderNormToSensorNorm(0.50f, 0.58f, sensorOrientation)
+        val boxW = (activeArray.width() * 0.44f).toInt().coerceAtLeast(64)
+        val boxH = (activeArray.height() * 0.44f).toInt().coerceAtLeast(64)
+        val cx = (activeArray.left + sx * activeArray.width()).toInt()
+        val cy = (activeArray.top + sy * activeArray.height()).toInt()
+        val left = (cx - boxW / 2).coerceIn(activeArray.left, activeArray.right - boxW)
+        val top = (cy - boxH / 2).coerceIn(activeArray.top, activeArray.bottom - boxH)
+        return arrayOf(MeteringRectangle(left, top, boxW, boxH, MeteringRectangle.METERING_WEIGHT_MAX))
     }
 
     /**
