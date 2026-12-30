@@ -31,7 +31,8 @@ class MediaStoreRepository(private val context: Context) {
 
     data class SaveResult(
         val uri: Uri?,
-        val error: String? = null
+        val error: String? = null,
+        val fileSizeBytes: Long = 0L
     )
 
     private val relativePath = "${Environment.DIRECTORY_DCIM}/VelaRaw"
@@ -411,7 +412,13 @@ class MediaStoreRepository(private val context: Context) {
             if (updated <= 0) {
                 throw IllegalStateException("Unable to publish MediaStore entry")
             }
-            SaveResult(uri, null)
+
+            // Re-verify finalized entry size > 0 after IS_PENDING = 0 so gallery visibility is backed by real bytes.
+            val finalSize = context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0L
+            if (finalSize <= 0L) {
+                throw IllegalStateException("Published MediaStore file is empty (0 bytes)")
+            }
+            SaveResult(uri, null, finalSize)
         } catch (t: Throwable) {
             runCatching { context.contentResolver.delete(uri, null, null) }
             val msg = if (t.message?.contains("ENOSPC", ignoreCase = true) == true ||

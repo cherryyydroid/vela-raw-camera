@@ -3,8 +3,12 @@ package com.velaraw.camera.camera
 import android.hardware.camera2.CameraCharacteristics
 import com.velaraw.camera.data.OutputResolution
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 class BayerSuperResEngineTest {
 
@@ -64,5 +68,125 @@ class BayerSuperResEngineTest {
         val wLarge = BayerSuperResEngine.wienerWeight(0.5f, 0.01f)
         assertTrue(wSmall > wLarge)
         assertTrue(wLarge >= 0.08f)
+    }
+
+    @Test
+    fun raw16MpPlane_4624x3468_packedAndPaddedStrides_andEdgeShifts_neverOverflowOrThrow() {
+        val w = 4624
+        val h = 3468
+        val packedStride = w * 2
+        val packedSize = w * h * 2
+        assertEquals(32_072_064, packedSize)
+
+        // Verify 64-bit byte offset avoids Int overflow at large strides/rows.
+        assertEquals(32_072_062L, BayerSuperResEngine.computeRawByteOffset(w - 1, h - 1, packedStride, 2))
+        assertTrue(BayerSuperResEngine.computeRawByteOffset(0, 1_000_000, 9_248, 2) > Int.MAX_VALUE.toLong())
+
+        // Verify non-finite and oversized shifts are rejected safely.
+        assertNull(BayerSuperResEngine.sanitizeShift(Float.NaN, 0f))
+        assertNull(BayerSuperResEngine.sanitizeShift(0f, Float.POSITIVE_INFINITY))
+        assertNull(BayerSuperResEngine.sanitizeShift(60f, 0f, maxAbsShift = 48f))
+        assertNotNull(BayerSuperResEngine.sanitizeShift(-12.5f, 8.25f, maxAbsShift = 48f))
+
+        // 1. Packed 4624x3468 (32,072,064-byte) RAW_SENSOR plane
+        val packedBuf = ByteBuffer.allocateDirect(packedSize).order(ByteOrder.LITTLE_ENDIAN)
+        fun putSample(buf: ByteBuffer, stride: Int, x: Int, y: Int, value: Int) {
+            buf.putShort((y.toLong() * stride + x.toLong() * 2L).toInt(), value.toShort())
+        }
+        putSample(packedBuf, packedStride, 0, 0, 123)
+        putSample(packedBuf, packedStride, 2312, 1040, 456)
+        putSample(packedBuf, packedStride, 2312, 1734, 789)
+        putSample(packedBuf, packedStride, w - 1, h - 1, 1001)
+
+        val meta = BayerSuperResEngine.RawMetadata(
+            width = w,
+            height = h,
+            rowStrideBytes = packedStride,
+            cfaPattern = CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB,
+            blackLevel = floatArrayOf(64f, 64f, 64f, 64f),
+            whiteLevel = 1023f,
+            wbGains = floatArrayOf(1.8f, 1.0f, 1.0f, 1.5f),
+            ccm = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f),
+            pixelStrideBytes = 2
+        )
+
+        val packedShorts = BayerSuperResEngine.copyRawPlaneToShortArray(
+            buffer = packedBuf,
+            width = w,
+            height = h,
+            rowStrideBytes = packedStride,
+            pixelStrideBytes = 2
+        )
+        assertEquals(w * h, packedShorts.size)
+        assertEquals(123, packedShorts[0].toInt() and 0xFFFF)
+        assertEquals(456, packedShorts[1040 * w + 2312].toInt() and 0xFFFF)
+        assertEquals(789, packedShorts[1734 * w + 2312].toInt() and 0xFFFF)
+        assertEquals(1001, packedShorts[(h - 1) * w + (w - 1)].toInt() and 0xFFFF)
+
+        val slice = BayerSuperResEngine.RawSlice(packedShorts, w, startRow = 0, rowCount = h)
+        // Exercise the exact rows & routines that crashed with Int overflow (-1917024880)
+        val proxy = BayerSuperResEngine.buildGreenProxy(slice, w, h, w / 8, h / 8, 8, meta)
+        assertEquals((w / 8) * (h / 8), proxy.size)
+        val sigma = BayerSuperResEngine.estimateGreenNoiseSigma(slice, w, h, meta)
+        assertTrue(sigma.isFinite() && sigma > 0f)
+
+        val shift = BayerSuperResEngine.refineSubPixelRawShift(slice, slice, w, h, -3000, 3000, meta)
+        assertTrue(shift.dx.isFinite() && shift.dy.isFinite())
+
+        val tileSize = 32
+        val tilesX = (w + tileSize - 1) / tileSize
+        val tilesY = (h + tileSize - 1) / tileSize
+        val maskEdge = BayerSuperResEngine.evaluateRawTileMotionMask(
+            ref = slice,
+            cand = slice,
+            w = w,
+            h = h,
+            dx = -64,
+            dy = 64,
+            tileSize = tileSize,
+            tilesX = tilesX,
+            tilesY = tilesY,
+            noiseSigma = sigma,
+            meta = meta
+        )
+        val maskExtreme = BayerSuperResEngine.evaluateRawTileMotionMask(
+            ref = slice,
+            cand = slice,
+            w = w,
+            h = h,
+            dx = w,
+            dy = -h,
+            tileSize = tileSize,
+            tilesX = tilesX,
+            tilesY = tilesY,
+            noiseSigma = sigma,
+            meta = meta
+        )
+        assertNotNull(maskEdge)
+        assertNotNull(maskExtreme)
+
+        // Out-of-bounds reads clamp safely
+        assertTrue(slice.readNormalized(-100, -50, meta).isFinite())
+        assertTrue(slice.readNormalized(w + 500, h + 500, meta).isFinite())
+
+        // 2. Padded rowStride (64 bytes extra per row)
+        val paddedStride = packedStride + 64
+        val paddedBuf = ByteBuffer.allocateDirect(paddedStride * h).order(ByteOrder.LITTLE_ENDIAN)
+        putSample(paddedBuf, paddedStride, 0, 0, 211)
+        putSample(paddedBuf, paddedStride, w - 1, 0, 311)
+        putSample(paddedBuf, paddedStride, 0, 1734, 411)
+        putSample(paddedBuf, paddedStride, w - 1, h - 1, 911)
+
+        val paddedSlice = BayerSuperResEngine.copyRawPlaneToShortArray(
+            buffer = paddedBuf,
+            width = w,
+            height = h,
+            rowStrideBytes = paddedStride,
+            pixelStrideBytes = 2,
+            startRow = 1734,
+            rowCount = h - 1734
+        )
+        assertEquals(411, paddedSlice[0].toInt() and 0xFFFF)
+        assertEquals(911, paddedSlice[(h - 1734 - 1) * w + (w - 1)].toInt() and 0xFFFF)
     }
 }

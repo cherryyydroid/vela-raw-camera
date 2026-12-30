@@ -55,14 +55,15 @@ object PreviewAnalyzer {
             val stepY = (srcH / 48).coerceAtLeast(1)
             val rot = ((sensorOrientation % 360) + 360) % 360
             var y = 0
+            val bufLimit = buf.limit().toLong()
             while (y < srcH) {
-                val rowBase = y * rowStride
+                val rowBase = y.toLong() * rowStride.toLong()
                 val ny = y.toFloat() / (srcH - 1).coerceAtLeast(1)
                 var x = 0
                 while (x < srcW) {
-                    val idx = rowBase + x * pixelStride
-                    if (idx < buf.limit()) {
-                        val luma = buf.get(idx).toInt() and 0xFF
+                    val idx = rowBase + x.toLong() * pixelStride.toLong()
+                    if (idx in 0L until bufLimit) {
+                        val luma = buf.get(idx.toInt()).toInt() and 0xFF
                         bins[luma shr 2]++
                         fineHist[luma]++
                         if (luma >= 245) clippedSamples++
@@ -132,6 +133,7 @@ object PreviewAnalyzer {
             val outW = if (rotate90) OVERLAY_H else OVERLAY_W
             val outH = if (rotate90) OVERLAY_W else OVERLAY_H
             val luma = IntArray(outW * outH)
+            val bufLimit = buf.limit().toLong()
 
             for (oy in 0 until outH) {
                 val v = oy.toFloat() / (outH - 1).coerceAtLeast(1)
@@ -140,8 +142,8 @@ object PreviewAnalyzer {
                     val (snx, sny) = CameraOrientation.viewfinderNormToSensorNorm(u, v, sensorOrientation)
                     val sx = (snx * (srcW - 1)).toInt().coerceIn(0, srcW - 1)
                     val sy = (sny * (srcH - 1)).toInt().coerceIn(0, srcH - 1)
-                    val idx = sy * rowStride + sx * pixelStride
-                    luma[oy * outW + ox] = if (idx in 0 until buf.limit()) buf.get(idx).toInt() and 0xFF else 0
+                    val idx = sy.toLong() * rowStride.toLong() + sx.toLong() * pixelStride.toLong()
+                    luma[oy * outW + ox] = if (idx in 0L until bufLimit) buf.get(idx.toInt()).toInt() and 0xFF else 0
                 }
             }
 

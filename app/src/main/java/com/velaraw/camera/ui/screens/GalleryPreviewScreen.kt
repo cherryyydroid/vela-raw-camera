@@ -357,7 +357,11 @@ fun GalleryPreviewScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             BasicText(
-                                text = photo.failureReason ?: "Portrait render failed (original DNG is safe)",
+                                text = photo.failureReason ?: if (photo.dngUri != null) {
+                                    "Portrait render failed (DNG safe)"
+                                } else {
+                                    "Portrait render failed (DNG not saved)"
+                                },
                                 style = typo.microTelemetry.copy(color = Color.White.copy(alpha = 0.9f)),
                                 modifier = Modifier.weight(1f).padding(end = 10.dp)
                             )

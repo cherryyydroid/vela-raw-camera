@@ -62,6 +62,8 @@ class PortraitJobManager(
         val outputResolution: OutputResolution = OutputResolution.SUPER_RES_24MP,
         val isBacklitScene: Boolean = false,
         val dngUri: Uri? = null,
+        val dngSaved: Boolean = false,
+        val dngSaveError: String? = null,
         val previewUri: Uri? = null,
         val unblurredUri: Uri? = null,
         val depthUri: Uri? = null,
@@ -183,7 +185,7 @@ class PortraitJobManager(
                             updateRecord(rec.jobId) {
                                 it.copy(
                                     state = CaptureJobState.FAILED,
-                                    failureReason = "Interrupted before finish — original DNG safe"
+                                    failureReason = "Interrupted before finish ${dngStatusSuffix(rec)}"
                                 )
                             }
                         }
@@ -206,6 +208,8 @@ class PortraitJobManager(
         outputResolution: OutputResolution,
         isBacklitScene: Boolean,
         dngUri: Uri?,
+        dngSaved: Boolean = dngUri != null,
+        dngSaveError: String? = null,
         iso: Int,
         exposureTimeNs: Long,
         aperture: Float,
@@ -233,7 +237,9 @@ class PortraitJobManager(
             useRawMfsr = true,
             outputResolution = outputResolution,
             isBacklitScene = isBacklitScene,
-            dngUri = dngUri,
+            dngUri = dngUri.takeIf { dngSaved },
+            dngSaved = dngSaved && dngUri != null,
+            dngSaveError = dngSaveError,
             iso = iso,
             exposureTimeNs = exposureTimeNs,
             aperture = aperture,
@@ -269,6 +275,8 @@ class PortraitJobManager(
         baseName: String,
         jpegFrames: List<ByteArray>,
         dngUri: Uri?,
+        dngSaved: Boolean = dngUri != null,
+        dngSaveError: String? = null,
         iso: Int,
         exposureTimeNs: Long,
         aperture: Float,
@@ -296,7 +304,9 @@ class PortraitJobManager(
             createdMs = System.currentTimeMillis(),
             isPortrait = true,
             useRawMfsr = false,
-            dngUri = dngUri,
+            dngUri = dngUri.takeIf { dngSaved },
+            dngSaved = dngSaved && dngUri != null,
+            dngSaveError = dngSaveError,
             iso = iso,
             exposureTimeNs = exposureTimeNs,
             aperture = aperture,
@@ -329,10 +339,12 @@ class PortraitJobManager(
     }
 
     fun retryJob(jobId: String) {
+        val rec = _jobs.value.firstOrNull { it.jobId == jobId }
         val spoolDir = File(spoolRootDir, jobId)
         val hasCheckpoint = PortraitCheckpointStore.mergedRgbFile(context, jobId).exists()
         if (!hasCheckpoint && (!spoolDir.exists() || spoolDir.listFiles().isNullOrEmpty())) {
-            _statusToast.value = "Source frames cleaned up — original DNG remains in DCIM/VelaRaw"
+            val suffix = rec?.let { dngStatusSuffix(it) } ?: "(DNG status unknown)"
+            _statusToast.value = "Source frames cleaned up $suffix"
             return
         }
         updateRecord(jobId) {
@@ -345,15 +357,23 @@ class PortraitJobManager(
     }
 
     fun cancelJob(jobId: String) {
+        val rec = _jobs.value.firstOrNull { it.jobId == jobId }
         runCatching { workManager.cancelUniqueWork("vela_portrait_$jobId") }
         PortraitCheckpointStore.clearJob(context, jobId)
         depthEngine.clearCacheEntry(jobId)
+        val suffix = rec?.let { dngStatusSuffix(it) } ?: "(DNG not saved)"
         updateRecord(jobId) {
             it.copy(
                 state = CaptureJobState.FAILED,
-                failureReason = "Cancelled by user (DNG safe)"
+                failureReason = "Cancelled by user $suffix"
             )
         }
+    }
+
+    private fun dngStatusSuffix(rec: PortraitJobRecord): String = when {
+        rec.dngSaved && rec.dngUri != null -> "(DNG safe)"
+        !rec.dngSaveError.isNullOrBlank() -> "(DNG FAILED: ${rec.dngSaveError})"
+        else -> "(DNG not saved)"
     }
 
     private fun scheduleWorker(jobId: String) {
@@ -707,10 +727,11 @@ class PortraitJobManager(
             throw ce
         } catch (t: Throwable) {
             val msg = t.message ?: t.javaClass.simpleName
+            val dngNote = dngStatusSuffix(rec)
             updateRecord(jobId) {
-                it.copy(state = CaptureJobState.FAILED, failureReason = msg)
+                it.copy(state = CaptureJobState.FAILED, failureReason = "$msg $dngNote")
             }
-            _statusToast.value = "Render failed: $msg (DNG safe)"
+            _statusToast.value = "Render failed: $msg $dngNote"
             throw t
         }
     }
@@ -841,7 +862,10 @@ class PortraitJobManager(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            updateRecord(jobId) { it.copy(state = CaptureJobState.FAILED, failureReason = t.message ?: t.javaClass.simpleName) }
+            val msg = t.message ?: t.javaClass.simpleName
+            val dngNote = dngStatusSuffix(rec)
+            updateRecord(jobId) { it.copy(state = CaptureJobState.FAILED, failureReason = "$msg $dngNote") }
+            _statusToast.value = "Render failed: $msg $dngNote"
             throw t
         }
     }
@@ -899,6 +923,7 @@ class PortraitJobManager(
             put("width", m.width)
             put("height", m.height)
             put("rowStrideBytes", m.rowStrideBytes)
+            put("pixelStrideBytes", m.pixelStrideBytes)
             put("cfaPattern", m.cfaPattern)
             put("whiteLevel", m.whiteLevel.toDouble())
             put("blackLevel", JSONArray().apply { m.blackLevel.forEach { put(it.toDouble()) } })
@@ -922,7 +947,8 @@ class PortraitJobManager(
             blackLevel = FloatArray(4) { blArr.getDouble(it).toFloat() },
             whiteLevel = o.getDouble("whiteLevel").toFloat(),
             wbGains = FloatArray(4) { wbArr.getDouble(it).toFloat() },
-            ccm = FloatArray(9) { ccmArr.getDouble(it).toFloat() }
+            ccm = FloatArray(9) { ccmArr.getDouble(it).toFloat() },
+            pixelStrideBytes = o.optInt("pixelStrideBytes", 2).coerceAtLeast(2)
         )
     }.getOrNull()
 
@@ -940,6 +966,8 @@ class PortraitJobManager(
                     put("outputResolution", r.outputResolution.name)
                     put("isBacklitScene", r.isBacklitScene)
                     r.dngUri?.let { put("dngUri", it.toString()) }
+                    put("dngSaved", r.dngSaved)
+                    r.dngSaveError?.let { put("dngSaveError", it) }
                     r.previewUri?.let { put("previewUri", it.toString()) }
                     r.unblurredUri?.let { put("unblurredUri", it.toString()) }
                     r.depthUri?.let { put("depthUri", it.toString()) }
@@ -994,6 +1022,7 @@ class PortraitJobManager(
                 runCatching { ResolutionClass.valueOf(o.getString("resolutionClass")) }.getOrNull()
             } else null
 
+            val parsedDngUri = o.optString("dngUri").takeIf { it.isNotBlank() }?.let(Uri::parse)
             out.add(
                 PortraitJobRecord(
                     jobId = o.getString("jobId"),
@@ -1004,7 +1033,9 @@ class PortraitJobManager(
                     useRawMfsr = o.optBoolean("useRawMfsr", false),
                     outputResolution = outRes,
                     isBacklitScene = o.optBoolean("isBacklitScene", false),
-                    dngUri = o.optString("dngUri").takeIf { it.isNotBlank() }?.let(Uri::parse),
+                    dngUri = parsedDngUri,
+                    dngSaved = o.optBoolean("dngSaved", parsedDngUri != null),
+                    dngSaveError = o.optString("dngSaveError").takeIf { it.isNotBlank() },
                     previewUri = o.optString("previewUri").takeIf { it.isNotBlank() }?.let(Uri::parse),
                     unblurredUri = o.optString("unblurredUri").takeIf { it.isNotBlank() }?.let(Uri::parse),
                     depthUri = o.optString("depthUri").takeIf { it.isNotBlank() }?.let(Uri::parse),

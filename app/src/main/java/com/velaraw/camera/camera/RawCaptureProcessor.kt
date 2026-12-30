@@ -27,10 +27,14 @@ object RawCaptureProcessor {
         orientationDegrees: Int,
         outputStream: OutputStream
     ) {
+        val planeBuf = rawImage.planes.getOrNull(0)?.buffer
+            ?: throw IllegalStateException("RAW_SENSOR Image has no plane 0 buffer")
+        planeBuf.rewind()
         DngCreator(characteristics, captureResult).use { creator ->
             creator.setOrientation(toExifOrientation(orientationDegrees))
             creator.setDescription("Vela Raw — Cinema-Flat Linear DNG")
             creator.writeImage(outputStream, rawImage)
+            outputStream.flush()
         }
     }
 
@@ -42,10 +46,12 @@ object RawCaptureProcessor {
         orientationDegrees: Int,
         outputStream: OutputStream
     ) {
+        mergedBuffer.rewind()
         DngCreator(characteristics, captureResult).use { creator ->
             creator.setOrientation(toExifOrientation(orientationDegrees))
             creator.setDescription("Vela Raw — 4-Frame CFA-Safe Linear DNG")
             creator.writeByteBuffer(outputStream, size, mergedBuffer, 0L)
+            outputStream.flush()
         }
     }
 

@@ -350,11 +350,27 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 val (jobId, spoolDir) = jobManager.allocateSpoolDir()
+                val baseName = mediaRepo.createTimestampBaseName(
+                    prefix = if (isPortrait) "VELA_PORTRAIT" else "VELA"
+                )
                 val output = cameraEngine.captureStill(
                     wantRaw = wantRaw,
                     wantNeutral = wantNeutral,
                     burstCount = burstCount,
-                    spoolDir = if (usingRaw) spoolDir else null
+                    spoolDir = if (usingRaw) spoolDir else null,
+                    dngWriter = if (wantRaw && usingRaw) {
+                        { rawImage, chars, result, rotDeg ->
+                            mediaRepo.saveDngWithResult(baseName) { out ->
+                                RawCaptureProcessor.writeDngFromImage(
+                                    characteristics = chars,
+                                    captureResult = result,
+                                    rawImage = rawImage,
+                                    orientationDegrees = rotDeg,
+                                    outputStream = out
+                                )
+                            }
+                        }
+                    } else null
                 )
                 if (output == null) {
                     withContext(Dispatchers.IO) { spoolDir.deleteRecursively() }
@@ -362,56 +378,35 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                val baseName = mediaRepo.createTimestampBaseName(
-                    prefix = if (isPortrait) "VELA_PORTRAIT" else "VELA"
-                )
+                var dngSaved = output.dngSaved && output.dngUri != null
+                var savedDngUri: Uri? = output.dngUri.takeIf { dngSaved }
+                var dngSaveError: String? = output.dngSaveError
+                var rawSaveMs = output.rawSaveMs
 
-                var savedDngUri: Uri? = null
-                var dngSaveError: String? = null
-                var rawSaveMs = 0L
-
-                // 1. Save untouched, uncolored, unblurred linear 16MP Bayer .dng immediately with locked CameraOrientation.
-                if (wantRaw && output.captureResult != null && output.rawSize != null) {
+                // Fallback DNG save ONLY when live Image dngWriter did not run (e.g., non-spool rawFrames path).
+                if (!dngSaved && wantRaw && output.rawFrames.isNotEmpty() && output.captureResult != null && output.rawSize != null) {
                     val tRaw0 = System.nanoTime()
-                    if (output.rawFrameFiles.isNotEmpty()) {
-                        val firstRawFile = output.rawFrameFiles.first()
+                    val mergedRaw = withContext(Dispatchers.Default) {
+                        if (output.rawFrames.size > 1) {
+                            MultiFrameBurstMerger.mergeRawBurst(output.rawFrames, output.whiteLevel)
+                        } else {
+                            output.rawFrames.first().buffer.duplicate().apply { rewind() }
+                        }
+                    }
+                    if (mergedRaw != null) {
                         val dngRes = mediaRepo.saveDngWithResult(baseName) { out ->
-                            java.io.RandomAccessFile(firstRawFile, "r").use { raf ->
-                                val mapped = raf.channel.map(java.nio.channels.FileChannel.MapMode.READ_ONLY, 0L, raf.length())
-                                RawCaptureProcessor.writeDngFromMergedBuffer(
-                                    characteristics = output.characteristics,
-                                    captureResult = output.captureResult,
-                                    mergedBuffer = mapped,
-                                    size = output.rawSize,
-                                    orientationDegrees = output.captureRotationDegrees,
-                                    outputStream = out
-                                )
-                            }
+                            RawCaptureProcessor.writeDngFromMergedBuffer(
+                                characteristics = output.characteristics,
+                                captureResult = output.captureResult,
+                                mergedBuffer = mergedRaw,
+                                size = output.rawSize,
+                                orientationDegrees = output.captureRotationDegrees,
+                                outputStream = out
+                            )
                         }
-                        savedDngUri = dngRes.uri
-                        dngSaveError = dngRes.error
-                    } else if (output.rawFrames.isNotEmpty()) {
-                        val mergedRaw = withContext(Dispatchers.Default) {
-                            if (output.rawFrames.size > 1) {
-                                MultiFrameBurstMerger.mergeRawBurst(output.rawFrames, output.whiteLevel)
-                            } else {
-                                output.rawFrames.first().buffer.duplicate().apply { rewind() }
-                            }
-                        }
-                        if (mergedRaw != null) {
-                            val dngRes = mediaRepo.saveDngWithResult(baseName) { out ->
-                                RawCaptureProcessor.writeDngFromMergedBuffer(
-                                    characteristics = output.characteristics,
-                                    captureResult = output.captureResult,
-                                    mergedBuffer = mergedRaw,
-                                    size = output.rawSize,
-                                    orientationDegrees = output.captureRotationDegrees,
-                                    outputStream = out
-                                )
-                            }
-                            savedDngUri = dngRes.uri
-                            dngSaveError = dngRes.error
-                        }
+                        dngSaved = dngRes.uri != null && dngRes.fileSizeBytes > 0L
+                        savedDngUri = dngRes.uri.takeIf { dngSaved }
+                        dngSaveError = if (dngSaved) null else (dngRes.error ?: "DNG verification failed (0 bytes)")
                     }
                     rawSaveMs = ((System.nanoTime() - tRaw0) / 1_000_000L).coerceAtLeast(1L)
                 }
@@ -436,6 +431,8 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                         outputResolution = targetRes,
                         isBacklitScene = isBacklit,
                         dngUri = savedDngUri,
+                        dngSaved = dngSaved,
+                        dngSaveError = dngSaveError,
                         iso = output.appliedIso,
                         exposureTimeNs = output.appliedExposureNs,
                         aperture = apertureVal,
@@ -452,10 +449,10 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                         captureWallMs = output.captureWallMs,
                         rawSaveMs = rawSaveMs
                     )
-                    _lastCaptureToast.value = if (savedDngUri != null) {
+                    _lastCaptureToast.value = if (dngSaved && savedDngUri != null) {
                         "DNG saved · Merging ${output.rawFrameFiles.size}× RAW → ${targetRes.shortLabel}..."
                     } else {
-                        "Merging ${output.rawFrameFiles.size}× RAW → ${targetRes.shortLabel}${dngSaveError?.let { " (RAW: $it)" } ?: ""}"
+                        "DNG FAILED (${dngSaveError ?: "unknown"}) · Merging ${output.rawFrameFiles.size}× RAW..."
                     }
                     return@launch
                 }
@@ -464,25 +461,29 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                 withContext(Dispatchers.IO) { spoolDir.deleteRecursively() }
 
                 // 3. RAW-only mode: report immediately.
-                if (!wantNeutral && savedDngUri != null) {
-                    _lastCaptureToast.value = "Linear DNG saved"
-                    _lastPhoto.value = CapturedPhoto(
-                        id = System.currentTimeMillis(),
-                        displayName = baseName,
-                        previewUri = savedDngUri,
-                        dngUri = savedDngUri,
-                        mimeType = "image/x-adobe-dng",
-                        width = output.rawSize?.width ?: 0,
-                        height = output.rawSize?.height ?: 0,
-                        dateTakenMs = System.currentTimeMillis(),
-                        iso = output.appliedIso,
-                        exposureTimeNs = output.appliedExposureNs,
-                        apertureLabel = "f/1.7",
-                        focalEquivMm = activePreset.equivMm,
-                        isPortrait = false,
-                        jobState = CaptureJobState.COMPLETED,
-                        resolutionClass = ResolutionClass.NATIVE_16MP_BINNED
-                    )
+                if (!wantNeutral) {
+                    if (dngSaved && savedDngUri != null) {
+                        _lastCaptureToast.value = "Linear DNG saved"
+                        _lastPhoto.value = CapturedPhoto(
+                            id = System.currentTimeMillis(),
+                            displayName = baseName,
+                            previewUri = savedDngUri,
+                            dngUri = savedDngUri,
+                            mimeType = "image/x-adobe-dng",
+                            width = output.rawSize?.width ?: 0,
+                            height = output.rawSize?.height ?: 0,
+                            dateTakenMs = System.currentTimeMillis(),
+                            iso = output.appliedIso,
+                            exposureTimeNs = output.appliedExposureNs,
+                            apertureLabel = "f/1.7",
+                            focalEquivMm = activePreset.equivMm,
+                            isPortrait = false,
+                            jobState = CaptureJobState.COMPLETED,
+                            resolutionClass = ResolutionClass.NATIVE_16MP_BINNED
+                        )
+                    } else {
+                        _lastCaptureToast.value = "DNG FAILED: ${dngSaveError ?: "unknown error"}"
+                    }
                     return@launch
                 }
 
@@ -500,6 +501,8 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                         baseName = baseName,
                         jpegFrames = output.jpegFrames,
                         dngUri = savedDngUri,
+                        dngSaved = dngSaved,
+                        dngSaveError = dngSaveError,
                         iso = output.appliedIso,
                         exposureTimeNs = output.appliedExposureNs,
                         aperture = apertureVal,

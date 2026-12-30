@@ -20,6 +20,7 @@ import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
 import android.media.ImageReader
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -31,6 +32,7 @@ import com.velaraw.camera.data.FocalPreset
 import com.velaraw.camera.data.FormatMode
 import com.velaraw.camera.data.LiveTelemetry
 import com.velaraw.camera.data.ManualControlsState
+import com.velaraw.camera.data.MediaStoreRepository
 import com.velaraw.camera.data.MeteringMode
 import com.velaraw.camera.data.OutputResolution
 import com.velaraw.camera.data.SceneLuminanceStats
@@ -90,9 +92,14 @@ class VelaCameraEngine(private val context: Context) {
         val previewZoomRatio: Float = 1.0f,
         val rawFrameFiles: List<File> = emptyList(),
         val rawRowStrideBytes: Int = 0,
+        val rawPixelStrideBytes: Int = 2,
         val rawMetadata: BayerSuperResEngine.RawMetadata? = null,
         val surfaceRotation: Int = Surface.ROTATION_0,
-        val lensFacing: Int = CameraCharacteristics.LENS_FACING_BACK
+        val lensFacing: Int = CameraCharacteristics.LENS_FACING_BACK,
+        val dngSaved: Boolean = false,
+        val dngUri: Uri? = null,
+        val dngSaveError: String? = null,
+        val rawSaveMs: Long = 0L
     )
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -151,10 +158,17 @@ class VelaCameraEngine(private val context: Context) {
     private val captureLock = Any()
     private var expectedRawFrames = 0
     private var expectedJpegFrames = 0
+    private var rawAcquiredCount = 0
+    private var failedRawCount = 0
+    private var holdFirstRawForDng = false
+    private var pendingDngImage: Image? = null
+    private var pendingDngTimestamp: Long = 0L
     private var activeRawSpoolDir: File? = null
     private var lastRawRowStrideBytes: Int = 0
+    private var lastRawPixelStrideBytes: Int = 2
     private var pendingRawDone: CompletableDeferred<Unit>? = null
     private var pendingJpegDone: CompletableDeferred<Unit>? = null
+    private var pendingFirstResultDone: CompletableDeferred<TotalCaptureResult>? = null
     private val pendingCaptureResults = ConcurrentHashMap<Long, TotalCaptureResult>()
     private var latestCaptureResult: TotalCaptureResult? = null
 
@@ -377,7 +391,8 @@ class VelaCameraEngine(private val context: Context) {
         wantRaw: Boolean,
         wantNeutral: Boolean,
         burstCount: Int,
-        spoolDir: File? = null
+        spoolDir: File? = null,
+        dngWriter: (suspend (Image, CameraCharacteristics, TotalCaptureResult, Int) -> MediaStoreRepository.SaveResult)? = null
     ): StillCaptureOutput? {
         val device = cameraDevice ?: return null
         val session = captureSession ?: return null
@@ -434,16 +449,25 @@ class VelaCameraEngine(private val context: Context) {
             spoolDir?.mkdirs()
             val rawDone = CompletableDeferred<Unit>()
             val jpegDone = CompletableDeferred<Unit>()
+            val firstResultDone = CompletableDeferred<TotalCaptureResult>()
             synchronized(captureLock) {
+                runCatching { pendingDngImage?.close() }
+                pendingDngImage = null
+                pendingDngTimestamp = 0L
                 rawFrameCollector.clear()
                 rawSpoolFileCollector.clear()
                 jpegFrameCollector.clear()
                 activeRawSpoolDir = if (useRaw) spoolDir else null
                 lastRawRowStrideBytes = 0
+                lastRawPixelStrideBytes = 2
+                rawAcquiredCount = 0
+                failedRawCount = 0
+                holdFirstRawForDng = useRaw && dngWriter != null
                 expectedRawFrames = if (useRaw) safeBurst else 0
                 expectedJpegFrames = if (useJpeg) safeBurst else 0
                 pendingRawDone = rawDone
                 pendingJpegDone = jpegDone
+                pendingFirstResultDone = firstResultDone
                 latestCaptureResult = null
             }
 
@@ -572,6 +596,7 @@ class VelaCameraEngine(private val context: Context) {
                         if (latestCaptureResult == null) {
                             latestCaptureResult = result
                         }
+                        pendingFirstResultDone?.complete(result)
                     }
                 }
 
@@ -580,9 +605,15 @@ class VelaCameraEngine(private val context: Context) {
                     request: CaptureRequest,
                     failure: CaptureFailure
                 ) {
-                    if (requests.size == 1) {
-                        rawDone.complete(Unit)
-                        jpegDone.complete(Unit)
+                    synchronized(captureLock) {
+                        failedRawCount++
+                        if (rawAcquiredCount + failedRawCount >= expectedRawFrames) {
+                            rawDone.complete(Unit)
+                        }
+                        if (requests.size == 1) {
+                            rawDone.complete(Unit)
+                            jpegDone.complete(Unit)
+                        }
                     }
                 }
             }
@@ -600,25 +631,103 @@ class VelaCameraEngine(private val context: Context) {
                 jpegDone.await()
             }
 
-            val collectedRaw: List<MultiFrameBurstMerger.RawBurstFrame>
-            val collectedRawFiles: List<File>
+            // Wait briefly for frame 0 TotalCaptureResult if its Image buffer arrived ahead of metadata.
+            val dngImgCheck: Image?
+            val dngTsCheck: Long
+            synchronized(captureLock) {
+                dngImgCheck = pendingDngImage
+                dngTsCheck = pendingDngTimestamp
+            }
+            if (dngImgCheck != null && pendingCaptureResults[dngTsCheck] == null && latestCaptureResult == null) {
+                withTimeoutOrNull(1500L) {
+                    firstResultDone.await()
+                }
+            }
+
+            val collectedRaw: MutableList<MultiFrameBurstMerger.RawBurstFrame>
+            val collectedRawFiles: MutableList<File>
             val collectedJpeg: List<ByteArray>
+            val dngImg: Image?
+            val dngTs: Long
             val resultMeta: TotalCaptureResult?
             val capturedStride: Int
+            val capturedPixelStride: Int
+            val activeSpoolRef: File?
             synchronized(captureLock) {
-                collectedRaw = rawFrameCollector.toList()
-                collectedRawFiles = rawSpoolFileCollector.toList()
+                collectedRaw = rawFrameCollector.toMutableList()
+                collectedRawFiles = rawSpoolFileCollector.toMutableList()
                 collectedJpeg = jpegFrameCollector.toList()
-                resultMeta = latestCaptureResult
+                dngImg = pendingDngImage
+                dngTs = pendingDngTimestamp
+                pendingDngImage = null
+                pendingDngTimestamp = 0L
+                resultMeta = pendingCaptureResults[dngTs] ?: latestCaptureResult
                 capturedStride = lastRawRowStrideBytes
+                capturedPixelStride = lastRawPixelStrideBytes
+                activeSpoolRef = activeRawSpoolDir
                 rawFrameCollector.clear()
                 rawSpoolFileCollector.clear()
                 jpegFrameCollector.clear()
                 activeRawSpoolDir = null
+                holdFirstRawForDng = false
                 pendingRawDone = null
                 pendingJpegDone = null
+                pendingFirstResultDone = null
             }
             pendingCaptureResults.clear()
+
+            // GUARANTEE: Write, flush, finalize (IS_PENDING = 0), and verify untouched .dng FIRST
+            // BEFORE copying frame 0 bytes to spool, closing the Image, or starting MFSR/portrait work.
+            var dngSaved = false
+            var dngUri: Uri? = null
+            var dngSaveError: String? = null
+            var rawSaveMs = 0L
+            if (dngImg != null) {
+                try {
+                    if (dngWriter != null) {
+                        val tRaw0 = System.nanoTime()
+                        if (resultMeta != null) {
+                            val dngPlaneBuf = dngImg.planes.getOrNull(0)?.buffer
+                            if (dngPlaneBuf != null) {
+                                dngPlaneBuf.rewind()
+                                val saveRes = dngWriter(dngImg, p.characteristics, resultMeta, lockedOrient.captureRotationDegrees)
+                                dngSaved = saveRes.uri != null && saveRes.fileSizeBytes > 0L
+                                dngUri = saveRes.uri.takeIf { dngSaved }
+                                dngSaveError = if (dngSaved) null else (saveRes.error ?: "DNG verification failed (0 bytes)")
+                            } else {
+                                dngSaveError = "RAW_SENSOR frame missing plane 0 buffer"
+                            }
+                        } else {
+                            dngSaveError = "Missing Camera2 TotalCaptureResult metadata for DNG"
+                        }
+                        rawSaveMs = ((System.nanoTime() - tRaw0) / 1_000_000L).coerceAtLeast(1L)
+                    }
+
+                    // Now safely copy frame 0 bytes AFTER DngCreator has finished & finalized MediaStore entry.
+                    val planeBuf0 = dngImg.planes.getOrNull(0)?.buffer
+                    if (planeBuf0 != null) {
+                        planeBuf0.rewind()
+                        if (activeSpoolRef != null) {
+                            val raw0File = File(activeSpoolRef, "raw_0.bin")
+                            val dup0 = planeBuf0.duplicate().apply { rewind() }
+                            FileOutputStream(raw0File).channel.use { fc ->
+                                while (dup0.hasRemaining()) {
+                                    fc.write(dup0)
+                                }
+                            }
+                            collectedRawFiles.add(raw0File)
+                        } else {
+                            collectedRaw.add(0, MultiFrameBurstMerger.copyRawFrame(dngImg))
+                        }
+                    }
+                } finally {
+                    runCatching { dngImg.close() }
+                }
+            } else if (wantRaw && dngWriter != null && useRaw) {
+                dngSaveError = "No RAW_SENSOR frame acquired for DNG"
+            }
+
+            collectedRawFiles.sortBy { it.name.removePrefix("raw_").removeSuffix(".bin").toIntOrNull() ?: 0 }
 
             if (collectedRaw.isEmpty() && collectedRawFiles.isEmpty() && collectedJpeg.isEmpty()) {
                 return null
@@ -639,7 +748,8 @@ class VelaCameraEngine(private val context: Context) {
                     height = rawSizeFinal.height,
                     rowStrideBytes = capturedStride,
                     characteristics = p.characteristics,
-                    captureResult = resultMeta
+                    captureResult = resultMeta,
+                    pixelStrideBytes = capturedPixelStride
                 )
             } else null
 
@@ -667,9 +777,14 @@ class VelaCameraEngine(private val context: Context) {
                 previewZoomRatio = previewZoomAtCapture,
                 rawFrameFiles = collectedRawFiles,
                 rawRowStrideBytes = capturedStride,
+                rawPixelStrideBytes = capturedPixelStride,
                 rawMetadata = rawMeta,
                 surfaceRotation = lockedOrient.surfaceRotation,
-                lensFacing = p.lensFacing
+                lensFacing = p.lensFacing,
+                dngSaved = dngSaved,
+                dngUri = dngUri,
+                dngSaveError = dngSaveError,
+                rawSaveMs = rawSaveMs
             )
         } catch (t: Throwable) {
             _errorMessage.value = "Capture failed: ${t.message}"
@@ -784,16 +899,28 @@ class VelaCameraEngine(private val context: Context) {
             rawReader = ImageReader.newInstance(chosenRawSize.width, chosenRawSize.height, ImageFormat.RAW_SENSOR, 10).apply {
                 setOnImageAvailableListener({ reader ->
                     val img: Image = reader.acquireNextImage() ?: return@setOnImageAvailableListener
+                    var closeImg = true
                     try {
                         val plane = img.planes[0]
                         val stride = plane.rowStride
+                        val pStride = plane.pixelStride.coerceAtLeast(2)
                         val spoolDir: File?
                         val frameIdx: Int
                         synchronized(captureLock) {
                             if (expectedRawFrames <= 0) return@setOnImageAvailableListener
                             lastRawRowStrideBytes = stride
+                            lastRawPixelStrideBytes = pStride
+                            frameIdx = rawAcquiredCount++
+                            if (holdFirstRawForDng && pendingDngImage == null) {
+                                pendingDngImage = img
+                                pendingDngTimestamp = img.timestamp
+                                closeImg = false
+                                if (rawAcquiredCount + failedRawCount >= expectedRawFrames) {
+                                    pendingRawDone?.complete(Unit)
+                                }
+                                return@setOnImageAvailableListener
+                            }
                             spoolDir = activeRawSpoolDir
-                            frameIdx = rawSpoolFileCollector.size + rawFrameCollector.size
                         }
                         if (spoolDir != null) {
                             val targetFile = File(spoolDir, "raw_$frameIdx.bin")
@@ -805,7 +932,7 @@ class VelaCameraEngine(private val context: Context) {
                             }
                             synchronized(captureLock) {
                                 rawSpoolFileCollector.add(targetFile)
-                                if (rawSpoolFileCollector.size >= expectedRawFrames) {
+                                if (rawAcquiredCount + failedRawCount >= expectedRawFrames) {
                                     pendingRawDone?.complete(Unit)
                                 }
                             }
@@ -813,13 +940,15 @@ class VelaCameraEngine(private val context: Context) {
                             val frame = MultiFrameBurstMerger.copyRawFrame(img)
                             synchronized(captureLock) {
                                 rawFrameCollector.add(frame)
-                                if (rawFrameCollector.size >= expectedRawFrames) {
+                                if (rawAcquiredCount + failedRawCount >= expectedRawFrames) {
                                     pendingRawDone?.complete(Unit)
                                 }
                             }
                         }
                     } finally {
-                        img.close()
+                        if (closeImg) {
+                            img.close()
+                        }
                     }
                 }, handler)
             }
@@ -1139,6 +1268,11 @@ class VelaCameraEngine(private val context: Context) {
     }
 
     private fun releaseReaders() {
+        synchronized(captureLock) {
+            runCatching { pendingDngImage?.close() }
+            pendingDngImage = null
+            pendingDngTimestamp = 0L
+        }
         runCatching { analysisReader?.close() }
         analysisReader = null
         runCatching { rawReader?.close() }

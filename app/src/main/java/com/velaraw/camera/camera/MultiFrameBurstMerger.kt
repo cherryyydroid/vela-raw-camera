@@ -21,58 +21,78 @@ object MultiFrameBurstMerger {
         val buffer: ByteBuffer,
         val width: Int,
         val height: Int,
-        val rowStrideBytes: Int
+        val rowStrideBytes: Int,
+        val pixelStrideBytes: Int = 2
     )
 
     fun copyRawFrame(image: Image): RawBurstFrame {
         val plane = image.planes[0]
+        plane.buffer.rewind()
         val src = plane.buffer.duplicate()
-        src.rewind()
-        val copy = ByteBuffer.allocateDirect(src.remaining()).order(ByteOrder.nativeOrder())
+        val copy = ByteBuffer.allocateDirect(src.remaining()).order(ByteOrder.LITTLE_ENDIAN)
         copy.put(src)
         copy.rewind()
         return RawBurstFrame(
             buffer = copy,
             width = image.width,
             height = image.height,
-            rowStrideBytes = plane.rowStride
+            rowStrideBytes = plane.rowStride,
+            pixelStrideBytes = plane.pixelStride.coerceAtLeast(2)
         )
     }
 
     /**
-     * Merges up to 4 raw 16-bit Bayer frames into a single direct little-endian ByteBuffer
-     * suitable for `DngCreator.writeByteBuffer(...)`.
+     * Merges up to 4 raw 16-bit Bayer frames into a single packed direct little-endian ByteBuffer
+     * suitable for `DngCreator.writeByteBuffer(...)`. Copies every plane safely into a [ShortArray]
+     * using 64-bit Long offsets before alignment/merging.
      */
     fun mergeRawBurst(frames: List<RawBurstFrame>, whiteLevel: Int): ByteBuffer? {
         if (frames.isEmpty()) return null
         val ref = frames.first()
         val w = ref.width
         val h = ref.height
-        val rowShorts = ref.rowStrideBytes / 2
+        if (w <= 0 || h <= 0) return null
 
         if (frames.size == 1) {
             return ref.buffer.duplicate().apply { rewind() }
         }
 
-        val refShorts = ref.buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-        val otherShorts = frames.drop(1).map {
-            it.buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        val refShorts = BayerSuperResEngine.copyRawPlaneToShortArray(
+            buffer = ref.buffer,
+            width = w,
+            height = h,
+            rowStrideBytes = ref.rowStrideBytes,
+            pixelStrideBytes = ref.pixelStrideBytes
+        )
+        val otherShorts = frames.drop(1).filter { it.width == w && it.height == h }.map {
+            BayerSuperResEngine.copyRawPlaneToShortArray(
+                buffer = it.buffer,
+                width = w,
+                height = h,
+                rowStrideBytes = it.rowStrideBytes,
+                pixelStrideBytes = it.pixelStrideBytes
+            )
+        }
+        if (otherShorts.isEmpty()) {
+            return ref.buffer.duplicate().apply { rewind() }
         }
 
         // Estimate Bayer-safe EVEN-integer translational shifts (max ±16px around center patch).
         val shifts = otherShorts.map { target ->
-            estimateBayerShift(refShorts, target, w, h, rowShorts)
+            estimateBayerShift(refShorts, target, w, h)
         }
 
-        val outBytes = ByteBuffer.allocateDirect(h * ref.rowStrideBytes).order(ByteOrder.LITTLE_ENDIAN)
-        val outShorts = outBytes.asShortBuffer()
-
+        val outBytesLen = w.toLong() * h.toLong() * 2L
+        if (outBytesLen <= 0L || outBytesLen > Int.MAX_VALUE.toLong()) {
+            return ref.buffer.duplicate().apply { rewind() }
+        }
+        val outBytes = ByteBuffer.allocateDirect(outBytesLen.toInt()).order(ByteOrder.LITTLE_ENDIAN)
         val noiseThreshold = (whiteLevel * 0.045f).toInt().coerceIn(40, 800)
 
         for (y in 0 until h) {
-            val rowOffset = y * rowShorts
+            val rowOffset = y * w
             for (x in 0 until w) {
-                val baseVal = refShorts.get(rowOffset + x).toInt() and 0xFFFF
+                val baseVal = refShorts[rowOffset + x].toInt() and 0xFFFF
                 var sum = baseVal * 2 // Weight reference frame slightly higher for sharpness anchor
                 var weight = 2
 
@@ -81,7 +101,7 @@ object MultiFrameBurstMerger {
                     val sx = x + dx
                     val sy = y + dy
                     if (sx in 0 until w && sy in 0 until h) {
-                        val v = otherShorts[fIdx].get(sy * rowShorts + sx).toInt() and 0xFFFF
+                        val v = otherShorts[fIdx][sy * w + sx].toInt() and 0xFFFF
                         val diff = abs(v - baseVal)
                         if (diff <= noiseThreshold) {
                             sum += v * 2
@@ -90,10 +110,9 @@ object MultiFrameBurstMerger {
                             sum += v
                             weight += 1
                         }
-                        // Large deltas are rejected as motion/ghosting outliers.
                     }
                 }
-                outShorts.put(rowOffset + x, (sum / weight).coerceIn(0, whiteLevel).toShort())
+                outBytes.putShort((sum / weight).coerceIn(0, whiteLevel).toShort())
             }
         }
 
@@ -178,11 +197,10 @@ object MultiFrameBurstMerger {
      * Coarse-to-fine Bayer-safe search returning even-integer (dx, dy) offsets.
      */
     private fun estimateBayerShift(
-        ref: java.nio.ShortBuffer,
-        target: java.nio.ShortBuffer,
+        ref: ShortArray,
+        target: ShortArray,
         width: Int,
-        height: Int,
-        rowShorts: Int
+        height: Int
     ): Pair<Int, Int> {
         val patchHalf = (minOf(width, height) / 10).coerceIn(48, 180)
         val cx = (width / 2) and 1.inv()
@@ -199,14 +217,16 @@ object MultiFrameBurstMerger {
                 var count = 0
                 var y = cy - patchHalf
                 while (y < cy + patchHalf) {
-                    val ry = y * rowShorts
-                    val ty = (y + dy) * rowShorts
-                    if (y in 0 until height && (y + dy) in 0 until height) {
+                    val ty = y + dy
+                    if (y in 0 until height && ty in 0 until height) {
+                        val ry = y * width
+                        val tRow = ty * width
                         var x = cx - patchHalf
                         while (x < cx + patchHalf) {
-                            if (x in 0 until width && (x + dx) in 0 until width) {
-                                val v0 = ref.get(ry + x).toInt() and 0xFFFF
-                                val v1 = target.get(ty + x + dx).toInt() and 0xFFFF
+                            val tx = x + dx
+                            if (x in 0 until width && tx in 0 until width) {
+                                val v0 = ref[ry + x].toInt() and 0xFFFF
+                                val v1 = target[tRow + tx].toInt() and 0xFFFF
                                 err += abs(v0 - v1)
                                 count++
                             }
@@ -233,14 +253,16 @@ object MultiFrameBurstMerger {
                 var err = 0L
                 var y = cy - patchHalf
                 while (y < cy + patchHalf) {
-                    val ry = y * rowShorts
-                    val ty = (y + cdy) * rowShorts
-                    if (y in 0 until height && (y + cdy) in 0 until height) {
+                    val ty = y + cdy
+                    if (y in 0 until height && ty in 0 until height) {
+                        val ry = y * width
+                        val tRow = ty * width
                         var x = cx - patchHalf
                         while (x < cx + patchHalf) {
-                            if (x in 0 until width && (x + cdx) in 0 until width) {
-                                val v0 = ref.get(ry + x).toInt() and 0xFFFF
-                                val v1 = target.get(ty + x + cdx).toInt() and 0xFFFF
+                            val tx = x + cdx
+                            if (x in 0 until width && tx in 0 until width) {
+                                val v0 = ref[ry + x].toInt() and 0xFFFF
+                                val v1 = target[tRow + tx].toInt() and 0xFFFF
                                 err += abs(v0 - v1)
                             }
                             x += step
