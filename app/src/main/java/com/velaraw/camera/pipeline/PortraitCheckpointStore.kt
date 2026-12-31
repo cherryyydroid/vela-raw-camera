@@ -18,7 +18,7 @@ import java.io.FileOutputStream
  */
 object PortraitCheckpointStore {
 
-    private const val DEPTH_MAGIC = 0x56445056 // "VDPV" v3 (+ Depth Pro Split & SAM 2.1 Small fields)
+    private const val DEPTH_MAGIC = 0x56445032 // "VDP2" v4 (Depth Pro 2-S INT8 + SAM 2.1)
     private const val MATTE_MAGIC = 0x564D4154 // "VMAT"
     private const val WB_MAGIC = 0x56574238    // "VWB8" (48-zone 6x8 spatial WB grid)
 
@@ -98,6 +98,9 @@ object PortraitCheckpointStore {
                 out.writeInt(result.height)
                 out.writeBoolean(result.usedMonocularModel)
                 out.writeBoolean(result.usedDepthPro)
+                out.writeFloat(result.depthPro2FocalPx)
+                out.writeFloat(result.sam2MaskCoveragePct)
+                out.writeUTF(result.fallbackErrorNote ?: "")
                 out.writeLong(result.depthProImageMs)
                 out.writeLong(result.depthProPatchMs)
                 out.writeLong(result.depthProDecoderMs)
@@ -169,6 +172,9 @@ object PortraitCheckpointStore {
             val h = dIn.readInt()
             val usedMono = dIn.readBoolean()
             val usedDepthPro = dIn.readBoolean()
+            val focalPx = dIn.readFloat()
+            val covPct = dIn.readFloat()
+            val fbNote = dIn.readUTF().takeIf { it.isNotBlank() }
             val dpImgMs = dIn.readLong()
             val dpPatchMs = dIn.readLong()
             val dpDecMs = dIn.readLong()
@@ -241,7 +247,10 @@ object PortraitCheckpointStore {
                 depthProBatchK = dpBatchK,
                 sam2EncoderMs = sam2EncMs,
                 sam2DecoderMs = sam2DecMs,
-                peakMemoryReport = peakMem
+                peakMemoryReport = peakMem,
+                depthPro2FocalPx = focalPx,
+                sam2MaskCoveragePct = covPct,
+                fallbackErrorNote = fbNote
             )
         }
     }.getOrNull()

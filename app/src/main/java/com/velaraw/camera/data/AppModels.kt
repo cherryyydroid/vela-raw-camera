@@ -81,10 +81,10 @@ enum class OutputResolution(
 }
 
 /**
- * Selectable neural depth engine: Apple Depth Pro Split Mobile (1536px q4f16) or Fast DA-V2 fallback.
+ * Selectable neural depth engine: Apple Depth Pro 2-S INT8 (single-pass metric) or Fast DA-V2 fallback.
  */
 enum class DepthQualityMode(val label: String, val shortLabel: String) {
-    DEPTH_PRO_ULTRA("Apple Depth Pro Ultra (1536px)", "Depth Pro"),
+    DEPTH_PRO_ULTRA("Apple Depth Pro 2-S INT8", "Depth Pro 2-S"),
     FAST_DEPTH_DAV2("Fast Depth (DA-V2)", "Fast DA-V2")
 }
 
@@ -245,7 +245,13 @@ data class RenderStageTimings(
     val sam2DecoderMs: Long = 0L,
     val peakMemoryReport: String = "",
     val subjectLutName: String = "",
-    val backgroundLutName: String = ""
+    val backgroundLutName: String = "",
+    val depthPro2FocalPx: Float = 0f,
+    val bokehBackendLabel: String = "CPU",
+    val lutBackendLabel: String = "CPU",
+    val rawVsLumoMeanDelta: Float = 0f,
+    val postRawSensitivityBoost: Int = 100,
+    val sam2MaskCoveragePct: Float = 0f
 )
 
 /**

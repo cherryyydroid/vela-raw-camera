@@ -1,6 +1,8 @@
 package com.velaraw.camera.diagnostic
 
+import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import com.velaraw.camera.data.RenderStageTimings
 import com.velaraw.camera.data.ResolutionClass
@@ -11,27 +13,217 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import kotlin.math.abs
 
 /**
- * Developer-only Portrait Diagnostic Lab state holder.
+ * Developer-only Portrait Diagnostic Lab state holder with **durable disk persistence**
+ * (`context.filesDir/last_portrait_diag.json` + compact preview PNGs under `filesDir/last_diag/`).
  *
- * Retains the latest portrait capture's 9 inspection layers (downscaled safely <= 720px so RAM stays
- * well under ~18MB total), legacy A/B disc-bokeh render, stage timings, and 1:1 pixel crop extractor
- * (100% / 200% / 300%) for zoom-detail benchmarking against GCam.
+ * Updates at every Stage B checkpoint so `PortraitDiagnosticLabScreen` NEVER shows
+ * `"No Portrait Capture Yet"` after any portrait attempt, even after a process restart or fallback.
  */
 object PortraitDiagnosticLab {
+
+    const val DIAG_JSON_FILENAME = "last_portrait_diag.json"
+    private const val DIAG_THUMBS_DIR = "last_diag"
 
     enum class LayerView(val shortLabel: String, val description: String) {
         ORIGINAL("Original", "Upright calibrated source ROI (no blur)"),
         RESOLUTION("Res Audit", "Native source vs output resolution honesty report"),
-        RAW_DEPTH("Raw Depth", "Depth Anything V2 percentile-normalized disparity"),
+        RAW_DEPTH("Raw Depth", "Apple Depth Pro 2-S INT8 / DA-V2 disparity"),
         REFINED_DEPTH("Refined Depth", "RGB-guided depth map (flat walls stay uniform)"),
-        SUBJECT_CONF("Subject Conf", "ML Kit raw foreground probability map"),
+        SUBJECT_CONF("Subject Conf", "SAM 2.1 / ML Kit raw foreground probability map"),
         ALPHA_MATTE("Alpha Matte", "RGB-guided hair/shoulder alpha matte"),
         FOCAL_PLANE("Focal Plane", "Green band marks sharp z_focus ± dead-zone"),
         COC_MAP("CoC Map", "Continuous physical Circle-of-Confusion heatmap"),
-        FINAL_BOKEH("Final Bokeh", "6-level linear-light highlight-aware pyramid")
+        FINAL_BOKEH("Final Bokeh", "Linear-HDR occlusion-aware bokeh + Dual LUT")
+    }
+
+    data class PersistedTelemetry(
+        val jobId: String = "",
+        val displayName: String = "",
+        val stage: String = "CAPTURE_START",
+        val timestampMs: Long = 0L,
+        val sourceResolutionLabel: String = "",
+        val outputResolutionLabel: String = "",
+        val framesMerged: Int = 0,
+        val framesRejected: Int = 0,
+        val hdrShortFramesMerged: Int = 0,
+        val postRawSensitivityBoost: Int = 100,
+        val burstMergeMs: Long = 0L,
+        val depthEngineName: String = "Apple Depth Pro 2-S INT8",
+        val depthInferenceMs: Long = 0L,
+        val depthPro2FocalPx: Float = 0f,
+        val sam2EngineName: String = "SAM 2.1 Hiera-Small",
+        val sam2Ms: Long = 0L,
+        val sam2MaskCoveragePct: Float = 0f,
+        val bokehBackend: String = "CPU",
+        val bokehMs: Long = 0L,
+        val lutBackend: String = "CPU",
+        val lutMs: Long = 0L,
+        val rawVsLumoMeanRgbDelta: Float = 0f,
+        val subjectLutName: String = "",
+        val backgroundLutName: String = "",
+        val rawOutputInfo: String = "",
+        val lumoOutputInfo: String = "",
+        val totalRenderMs: Long = 0L,
+        val wbGridTelemetry: String = "48-zone (6×8) · Neutral",
+        val orientationSummary: String = "",
+        val focalDepth: Float = 0.72f,
+        val appliedAperture: Float = 2.4f,
+        val peakMemoryReport: String = "",
+        val errorsAndFallbacks: String = ""
+    ) {
+        fun toJson(): String {
+            fun esc(s: String): String = buildString(s.length + 8) {
+                append('"')
+                for (ch in s) {
+                    when (ch) {
+                        '"' -> append("\\\"")
+                        '\\' -> append("\\\\")
+                        '\n' -> append("\\n")
+                        '\r' -> append("\\r")
+                        '\t' -> append("\\t")
+                        else -> if (ch.code < 0x20) append(' ') else append(ch)
+                    }
+                }
+                append('"')
+            }
+            return buildString(512) {
+                append('{')
+                append("\"jobId\":").append(esc(jobId)).append(',')
+                append("\"displayName\":").append(esc(displayName)).append(',')
+                append("\"stage\":").append(esc(stage)).append(',')
+                append("\"timestampMs\":").append(timestampMs).append(',')
+                append("\"sourceResolutionLabel\":").append(esc(sourceResolutionLabel)).append(',')
+                append("\"outputResolutionLabel\":").append(esc(outputResolutionLabel)).append(',')
+                append("\"framesMerged\":").append(framesMerged).append(',')
+                append("\"framesRejected\":").append(framesRejected).append(',')
+                append("\"hdrShortFramesMerged\":").append(hdrShortFramesMerged).append(',')
+                append("\"postRawSensitivityBoost\":").append(postRawSensitivityBoost).append(',')
+                append("\"burstMergeMs\":").append(burstMergeMs).append(',')
+                append("\"depthEngineName\":").append(esc(depthEngineName)).append(',')
+                append("\"depthInferenceMs\":").append(depthInferenceMs).append(',')
+                append("\"depthPro2FocalPx\":").append(if (depthPro2FocalPx.isFinite()) depthPro2FocalPx else 0f).append(',')
+                append("\"sam2EngineName\":").append(esc(sam2EngineName)).append(',')
+                append("\"sam2Ms\":").append(sam2Ms).append(',')
+                append("\"sam2MaskCoveragePct\":").append(if (sam2MaskCoveragePct.isFinite()) sam2MaskCoveragePct else 0f).append(',')
+                append("\"bokehBackend\":").append(esc(bokehBackend)).append(',')
+                append("\"bokehMs\":").append(bokehMs).append(',')
+                append("\"lutBackend\":").append(esc(lutBackend)).append(',')
+                append("\"lutMs\":").append(lutMs).append(',')
+                append("\"rawVsLumoMeanRgbDelta\":").append(if (rawVsLumoMeanRgbDelta.isFinite()) rawVsLumoMeanRgbDelta else 0f).append(',')
+                append("\"subjectLutName\":").append(esc(subjectLutName)).append(',')
+                append("\"backgroundLutName\":").append(esc(backgroundLutName)).append(',')
+                append("\"rawOutputInfo\":").append(esc(rawOutputInfo)).append(',')
+                append("\"lumoOutputInfo\":").append(esc(lumoOutputInfo)).append(',')
+                append("\"totalRenderMs\":").append(totalRenderMs).append(',')
+                append("\"wbGridTelemetry\":").append(esc(wbGridTelemetry)).append(',')
+                append("\"orientationSummary\":").append(esc(orientationSummary)).append(',')
+                append("\"focalDepth\":").append(if (focalDepth.isFinite()) focalDepth else 0.72f).append(',')
+                append("\"appliedAperture\":").append(if (appliedAperture.isFinite()) appliedAperture else 2.4f).append(',')
+                append("\"peakMemoryReport\":").append(esc(peakMemoryReport)).append(',')
+                append("\"errorsAndFallbacks\":").append(esc(errorsAndFallbacks))
+                append('}')
+            }
+        }
+
+        companion object {
+            private fun parseFlatJson(text: String): Map<String, String> {
+                val map = LinkedHashMap<String, String>()
+                val n = text.length
+                var i = 0
+                fun skipWs() { while (i < n && text[i].isWhitespace()) i++ }
+                fun readQuoted(): String {
+                    val sb = StringBuilder()
+                    if (i < n && text[i] == '"') i++
+                    while (i < n) {
+                        val c = text[i++]
+                        if (c == '"') break
+                        if (c == '\\' && i < n) {
+                            val e = text[i++]
+                            sb.append(
+                                when (e) {
+                                    '"' -> '"'
+                                    '\\' -> '\\'
+                                    'n' -> '\n'
+                                    'r' -> '\r'
+                                    't' -> '\t'
+                                    else -> e
+                                }
+                            )
+                        } else sb.append(c)
+                    }
+                    return sb.toString()
+                }
+                skipWs()
+                if (i >= n || text[i] != '{') return map
+                i++
+                while (i < n) {
+                    skipWs()
+                    if (i >= n || text[i] == '}') break
+                    if (text[i] == ',') { i++; continue }
+                    if (text[i] != '"') break
+                    val key = readQuoted()
+                    skipWs()
+                    if (i >= n || text[i] != ':') break
+                    i++
+                    skipWs()
+                    val valStr = if (i < n && text[i] == '"') {
+                        readQuoted()
+                    } else {
+                        val start = i
+                        while (i < n && text[i] != ',' && text[i] != '}' && !text[i].isWhitespace()) i++
+                        text.substring(start, i)
+                    }
+                    map[key] = valStr
+                }
+                return map
+            }
+
+            fun fromJson(jsonText: String): PersistedTelemetry? = runCatching {
+                val m = parseFlatJson(jsonText)
+                if (m.isEmpty()) return null
+                PersistedTelemetry(
+                    jobId = m["jobId"] ?: "",
+                    displayName = m["displayName"] ?: "",
+                    stage = m["stage"] ?: "UNKNOWN",
+                    timestampMs = m["timestampMs"]?.toLongOrNull() ?: 0L,
+                    sourceResolutionLabel = m["sourceResolutionLabel"] ?: "",
+                    outputResolutionLabel = m["outputResolutionLabel"] ?: "",
+                    framesMerged = m["framesMerged"]?.toIntOrNull() ?: 0,
+                    framesRejected = m["framesRejected"]?.toIntOrNull() ?: 0,
+                    hdrShortFramesMerged = m["hdrShortFramesMerged"]?.toIntOrNull() ?: 0,
+                    postRawSensitivityBoost = m["postRawSensitivityBoost"]?.toIntOrNull() ?: 100,
+                    burstMergeMs = m["burstMergeMs"]?.toLongOrNull() ?: 0L,
+                    depthEngineName = m["depthEngineName"] ?: "Apple Depth Pro 2-S INT8",
+                    depthInferenceMs = m["depthInferenceMs"]?.toLongOrNull() ?: 0L,
+                    depthPro2FocalPx = m["depthPro2FocalPx"]?.toFloatOrNull() ?: 0f,
+                    sam2EngineName = m["sam2EngineName"] ?: "SAM 2.1 Hiera-Small",
+                    sam2Ms = m["sam2Ms"]?.toLongOrNull() ?: 0L,
+                    sam2MaskCoveragePct = m["sam2MaskCoveragePct"]?.toFloatOrNull() ?: 0f,
+                    bokehBackend = m["bokehBackend"] ?: "CPU",
+                    bokehMs = m["bokehMs"]?.toLongOrNull() ?: 0L,
+                    lutBackend = m["lutBackend"] ?: "CPU",
+                    lutMs = m["lutMs"]?.toLongOrNull() ?: 0L,
+                    rawVsLumoMeanRgbDelta = m["rawVsLumoMeanRgbDelta"]?.toFloatOrNull() ?: 0f,
+                    subjectLutName = m["subjectLutName"] ?: "",
+                    backgroundLutName = m["backgroundLutName"] ?: "",
+                    rawOutputInfo = m["rawOutputInfo"] ?: "",
+                    lumoOutputInfo = m["lumoOutputInfo"] ?: "",
+                    totalRenderMs = m["totalRenderMs"]?.toLongOrNull() ?: 0L,
+                    wbGridTelemetry = m["wbGridTelemetry"] ?: "48-zone (6×8) · Neutral",
+                    orientationSummary = m["orientationSummary"] ?: "",
+                    focalDepth = m["focalDepth"]?.toFloatOrNull() ?: 0.72f,
+                    appliedAperture = m["appliedAperture"]?.toFloatOrNull() ?: 2.4f,
+                    peakMemoryReport = m["peakMemoryReport"] ?: "",
+                    errorsAndFallbacks = m["errorsAndFallbacks"] ?: ""
+                )
+            }.getOrNull()
+        }
     }
 
     data class Snapshot(
@@ -72,7 +264,108 @@ object PortraitDiagnosticLab {
     private val _latest = MutableStateFlow<Snapshot?>(null)
     val latest: StateFlow<Snapshot?> = _latest.asStateFlow()
 
+    private val _persisted = MutableStateFlow<PersistedTelemetry?>(null)
+    val persisted: StateFlow<PersistedTelemetry?> = _persisted.asStateFlow()
+
+    /** Pure-File write helper (directly JVM unit-testable for cold read persistence). */
+    fun writeTelemetryToFile(file: File, telemetry: PersistedTelemetry) {
+        file.parentFile?.mkdirs()
+        val tmp = File(file.parentFile, "${file.name}.tmp")
+        tmp.writeText(telemetry.toJson())
+        if (!tmp.renameTo(file)) {
+            tmp.copyTo(file, overwrite = true)
+            tmp.delete()
+        }
+        _persisted.value = telemetry
+    }
+
+    /** Pure-File read helper (directly JVM unit-testable for cold read persistence). */
+    fun readTelemetryFromFile(file: File): PersistedTelemetry? {
+        if (!file.exists() || file.length() <= 2L) return null
+        return PersistedTelemetry.fromJson(file.readText())
+    }
+
+    fun persistCheckpoint(context: Context, telemetry: PersistedTelemetry) {
+        runCatching {
+            writeTelemetryToFile(File(context.filesDir, DIAG_JSON_FILENAME), telemetry)
+        }
+    }
+
+    fun loadPersisted(context: Context): PersistedTelemetry? {
+        val loaded = runCatching {
+            readTelemetryFromFile(File(context.filesDir, DIAG_JSON_FILENAME))
+        }.getOrNull()
+        if (loaded != null) {
+            _persisted.value = loaded
+            // If in-memory snapshot was lost on cold restart, try restoring compact saved PNG thumbnails.
+            if (_latest.value == null) {
+                runCatching { restoreThumbsFromDisk(context, loaded) }
+            }
+        }
+        return loaded
+    }
+
+    private fun restoreThumbsFromDisk(context: Context, tel: PersistedTelemetry) {
+        val dir = File(context.filesDir, DIAG_THUMBS_DIR)
+        val orig = File(dir, "orig.png").takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.absolutePath) } ?: return
+        val final = File(dir, "final.png").takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.absolutePath) } ?: orig
+        val depth = File(dir, "depth.png").takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.absolutePath) }
+        val matte = File(dir, "matte.png").takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.absolutePath) }
+        _latest.value = Snapshot(
+            jobId = tel.jobId,
+            displayName = tel.displayName,
+            resolutionClass = ResolutionClass.RECONSTRUCTED_SR,
+            sourceResolutionLabel = tel.sourceResolutionLabel,
+            outputResolutionLabel = tel.outputResolutionLabel,
+            framesMerged = tel.framesMerged,
+            fallbackReason = tel.errorsAndFallbacks.takeIf { it.isNotBlank() },
+            focalDepth = tel.focalDepth,
+            appliedAperture = tel.appliedAperture,
+            recommendedAperture = tel.appliedAperture,
+            orientationSummary = tel.orientationSummary,
+            depthEngineTelemetry = tel.depthEngineName,
+            timings = RenderStageTimings(
+                srMergeMs = tel.burstMergeMs,
+                depthInferenceMs = tel.depthInferenceMs,
+                bokehRenderMs = tel.bokehMs,
+                lumoGradeMs = tel.lutMs,
+                totalFinalMs = tel.totalRenderMs,
+                framesMerged = tel.framesMerged,
+                framesRejected = tel.framesRejected,
+                hdrShortFramesMerged = tel.hdrShortFramesMerged,
+                edgeSamMs = tel.sam2Ms,
+                peakMemoryReport = tel.peakMemoryReport,
+                subjectLutName = tel.subjectLutName,
+                backgroundLutName = tel.backgroundLutName,
+                depthPro2FocalPx = tel.depthPro2FocalPx,
+                bokehBackendLabel = tel.bokehBackend,
+                lutBackendLabel = tel.lutBackend,
+                rawVsLumoMeanDelta = tel.rawVsLumoMeanRgbDelta,
+                postRawSensitivityBoost = tel.postRawSensitivityBoost,
+                sam2MaskCoveragePct = tel.sam2MaskCoveragePct
+            ),
+            originalThumb = orig,
+            finalBokehThumb = final,
+            legacyAbThumb = null,
+            rawDepthBmp = depth,
+            refinedDepthBmp = depth,
+            subjectConfBmp = matte,
+            alphaMatteBmp = matte,
+            focalPlaneBmp = null,
+            cocBmp = null,
+            usedEdgeSam = tel.sam2Ms > 0L,
+            edgeSamTelemetry = tel.sam2EngineName,
+            wbGridTelemetry = tel.wbGridTelemetry,
+            rawOutputInfo = tel.rawOutputInfo.takeIf { it.isNotBlank() },
+            lumoOutputInfo = tel.lumoOutputInfo.takeIf { it.isNotBlank() },
+            peakMemoryReport = tel.peakMemoryReport,
+            subjectLutName = tel.subjectLutName,
+            backgroundLutName = tel.backgroundLutName
+        )
+    }
+
     suspend fun recordSnapshot(
+        context: Context? = null,
         jobId: String,
         displayName: String,
         sharpSource: Bitmap,
@@ -152,7 +445,17 @@ object PortraitDiagnosticLab {
         )
         _latest.value = snap
 
-        // Recycle previous snapshot bitmaps cleanly off-thread so repeated captures never leak RAM.
+        // Save compact diagnostic thumbnails for instant reload after cold process restart.
+        if (context != null) {
+            runCatching {
+                val dir = File(context.filesDir, DIAG_THUMBS_DIR).apply { mkdirs() }
+                savePng(File(dir, "orig.png"), origThumb)
+                savePng(File(dir, "final.png"), finalThumb)
+                refinedDepthBmp?.let { savePng(File(dir, "depth.png"), it) }
+                alphaMatteBmp?.let { savePng(File(dir, "matte.png"), it) }
+            }
+        }
+
         if (prev != null) {
             listOfNotNull(
                 prev.originalThumb,
@@ -168,10 +471,15 @@ object PortraitDiagnosticLab {
         }
     }
 
-    /**
-     * Extracts an actual 1:1 center or normalized crop enlarged via nearest-neighbor for
-     * honest 100% / 200% / 300% zoom-detail inspection (zero smoothing).
-     */
+    private fun savePng(file: File, bmp: Bitmap) {
+        val tmp = File(file.parentFile, "${file.name}.tmp")
+        FileOutputStream(tmp).use { bmp.compress(Bitmap.CompressFormat.PNG, 90, it) }
+        if (!tmp.renameTo(file)) {
+            tmp.copyTo(file, overwrite = true)
+            tmp.delete()
+        }
+    }
+
     fun extractActualZoomCrop(source: Bitmap, zoomFactor: Int, normCx: Float = 0.5f, normCy: Float = 0.38f): Bitmap {
         val safeZoom = zoomFactor.coerceIn(1, 3)
         val cropW = (source.width / safeZoom).coerceIn(64, source.width)
@@ -208,7 +516,6 @@ object PortraitDiagnosticLab {
         val n = w * h
         val px = IntArray(n) { i ->
             val t = data[i].coerceIn(0f, 1f)
-            // Cool deep blue (sharp / CoC=0) -> cyan -> yellow -> magenta/red (far blur / CoC=1)
             val r = (t * 2.0f).coerceIn(0f, 1f)
             val g = (1f - abs(t - 0.5f) * 2.1f).coerceIn(0f, 1f)
             val b = (1f - t * 1.4f).coerceIn(0f, 1f)
@@ -245,7 +552,6 @@ object PortraitDiagnosticLab {
                 val g = (c shr 8) and 0xFF
                 val b = c and 0xFF
                 px[pRow + x] = if (delta <= deadZone) {
-                    // Subtle luminous green tint marking the sharp focal plane band
                     Color.rgb((r * 0.65f).toInt(), (g * 0.65f + 255f * 0.35f).toInt().coerceAtMost(255), (b * 0.65f + 120f * 0.35f).toInt().coerceAtMost(255))
                 } else {
                     Color.rgb((r * 0.72f).toInt(), (g * 0.72f).toInt(), (b * 0.72f).toInt())

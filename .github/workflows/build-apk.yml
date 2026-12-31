@@ -36,13 +36,13 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x ./gradlew
 
-      - name: Cache Ultra ONNX model weights (Depth Pro q4f16 + SAM 2.1 Small)
+      - name: Cache Ultra ONNX model weights (Depth Pro 2-S INT8 + SAM 2.1 Small)
         uses: actions/cache@v4
         with:
           path: |
-            app/src/main/assets/models/depth_pro
+            app/src/main/assets/models/depthpro2_s_int8.onnx
             app/src/main/assets/models/sam2.1_small
-          key: vela-ultra-onnx-depthpro-sam2.1-v1
+          key: vela-ultra-onnx-depthpro2s-sam2.1-v1
 
       - name: Download & verify offline ONNX models and Dual .cube LUTs
         run: |
@@ -56,7 +56,7 @@ jobs:
           fi
           echo "$DAV2_SHA  $DAV2" | sha256sum -c -
 
-          mkdir -p app/src/main/assets/models/depth_pro app/src/main/assets/models/sam2.1_small
+          mkdir -p app/src/main/assets/models/sam2.1_small
 
           download_and_verify() {
             local path="$1" url="$2" expected_sha="$3"
@@ -73,19 +73,11 @@ jobs:
             echo "Verified $path ($sz bytes)"
           }
 
-          # Apple Depth Pro Split Mobile (1536x1536 q4f16)
+          # Apple Depth Pro 2-S Dynamic INT8 (single-pass metric depth, 64,934,584 bytes)
           download_and_verify \
-            "app/src/main/assets/models/depth_pro/image.onnx" \
-            "https://huggingface.co/nathanaellbc/depth-pro-mobile-onnx/resolve/main/image.onnx" \
-            "b0ce5919882826923c0597dec441f4f8799a45d963294855ebe6a9246ee6b8db"
-          download_and_verify \
-            "app/src/main/assets/models/depth_pro/patch.onnx" \
-            "https://huggingface.co/nathanaellbc/depth-pro-mobile-onnx/resolve/main/patch.onnx" \
-            "c2e7788e46d9f21ece37c3c690975c3b99935ce890b23258fc0045017a5568f4"
-          download_and_verify \
-            "app/src/main/assets/models/depth_pro/decoder.onnx" \
-            "https://huggingface.co/nathanaellbc/depth-pro-mobile-onnx/resolve/main/decoder.onnx" \
-            "eb8b9a9f9f5b58c60c12f517b7ead72ed2316771333e90c7aad8915d12ef92b8"
+            "app/src/main/assets/models/depthpro2_s_int8.onnx" \
+            "https://huggingface.co/cansik/depthpro2-onnx/resolve/main/depthpro2-s-dynamic-int8.onnx" \
+            "2b4a8496bda16889a7aaf1c11a2e82dd88af3c6ac083e9fd16337506651d5103"
 
           # Meta SAM 2.1 Hiera-Small (FP32, If-nodes pre-simplified)
           download_and_verify \
@@ -110,15 +102,13 @@ jobs:
       - name: Build Release APK (debug-signed fallback)
         run: ./gradlew assembleRelease --stacktrace --no-daemon
 
-      - name: Verify all 5 ONNX models, DA-V2 fallback, and both .cube LUTs inside Release APK
+      - name: Verify Depth Pro 2-S INT8, SAM 2.1 Small, DA-V2 fallback, and both .cube LUTs inside Release APK
         run: |
           python3 - <<'PY'
           import zipfile
           apk = "app/build/outputs/apk/release/app-release.apk"
           required = [
-              ("assets/models/depth_pro/image.onnx", 150_000_000),
-              ("assets/models/depth_pro/patch.onnx", 150_000_000),
-              ("assets/models/depth_pro/decoder.onnx", 60_000_000),
+              ("assets/models/depthpro2_s_int8.onnx", 50_000_000),
               ("assets/models/sam2.1_small/encoder.onnx", 120_000_000),
               ("assets/models/sam2.1_small/decoder.onnx", 12_000_000),
               ("assets/depth_anything_v2_small_q8.onnx", 10_000_000),
@@ -128,6 +118,8 @@ jobs:
           with zipfile.ZipFile(apk, "r") as z:
               names = set(z.namelist())
               assert not any("edge_sam" in n for n in names), "Legacy edge_sam asset still in APK!"
+              assert not any("depth_pro/" in n for n in names), "Legacy Depth Pro v1 asset still in APK!"
+              assert not any("da3" in n for n in names), "Unwanted DA3 asset still in APK!"
               for entry, min_sz in required:
                   info = z.getinfo(entry)
                   assert info.compress_type == zipfile.ZIP_STORED, f"{entry} not ZIP_STORED"

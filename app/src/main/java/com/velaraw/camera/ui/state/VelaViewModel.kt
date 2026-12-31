@@ -108,7 +108,7 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
     private val _atmospherePalette = MutableStateFlow(AtmosphericPalette())
     val atmospherePalette: StateFlow<AtmosphericPalette> = _atmospherePalette.asStateFlow()
 
-    private val _depthEngineTelemetry = MutableStateFlow("Apple Depth Pro 1536px q4f16 · Checking...")
+    private val _depthEngineTelemetry = MutableStateFlow("Apple Depth Pro 2-S INT8 · Checking...")
     val depthEngineTelemetry: StateFlow<String> = _depthEngineTelemetry.asStateFlow()
 
     private val _edgeSamTelemetry = MutableStateFlow("SAM 2.1 Hiera-Small · Checking...")
@@ -440,13 +440,11 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
         val saveFlatDng = s.saveFlatDng
         val wantNeutral = true
 
-        // Deep HDR+ Bayer Drizzle burst sizing:
-        //   16MP / 24MP: 8 normal + 2 short (-1.5 EV highlight protection) = 10 RAW frames
-        //   32MP Ultra:  10 normal + 2 short (-1.5 EV highlight protection) = 12 RAW frames
+        // Lean 6-frame HDR+ Bayer burst: 5 normal subject-metered RAW + 1 short (-1.5 EV highlight protection).
         val useHdrBurst = usingRaw && (isPortrait || s.multiFrameDetailMerge || targetRes != com.velaraw.camera.data.OutputResolution.NATIVE_16MP)
-        val hdrShortFrames = if (useHdrBurst) 2 else 0
+        val hdrShortFrames = if (useHdrBurst) 1 else 0
         val burstCount = when {
-            useHdrBurst -> if (targetRes == com.velaraw.camera.data.OutputResolution.ULTRA_SR_32MP) 12 else 10
+            useHdrBurst -> 6
             usingRaw -> 1
             isPortrait && cameraEngine.isPortraitNative64MpAvailable() -> 1
             isPortrait -> 4

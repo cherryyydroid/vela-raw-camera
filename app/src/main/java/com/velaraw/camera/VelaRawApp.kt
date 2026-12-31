@@ -26,5 +26,6 @@ class VelaRawApp : Application() {
         portraitDepthEngine = PortraitDepthEngine(this)
         portraitJobManager = PortraitJobManager(this, mediaStoreRepository, portraitDepthEngine)
         portraitJobManager.ensureRecovered()
+        com.velaraw.camera.diagnostic.PortraitDiagnosticLab.loadPersisted(this)
     }
 }

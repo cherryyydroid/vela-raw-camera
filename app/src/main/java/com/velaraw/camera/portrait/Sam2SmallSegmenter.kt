@@ -143,31 +143,31 @@ class Sam2SmallSegmenter(private val context: Context) {
             var f1Shape = longArrayOf(1L, 64L, 128L, 128L)
 
             OnnxModelStore.globalCoordinator.runExclusiveSession {
-                createOrtOptions().use { opts ->
-                    env.createSession(encFile.absolutePath, opts).use { session ->
-                        val inName = session.inputNames.firstOrNull { it.contains("image") }
-                            ?: session.inputNames.first()
-                        val embOutName = session.outputNames.firstOrNull { it.contains("embed") } ?: "image_embed"
-                        val f0OutName = session.outputNames.firstOrNull { it.contains("0") } ?: "high_res_feats_0"
-                        val f1OutName = session.outputNames.firstOrNull { it.contains("1") } ?: "high_res_feats_1"
+                val (session, usedEp) = openSessionWithXnnpackFallback(env, encFile.absolutePath)
+                backendLabel = usedEp
+                session.use { s ->
+                    val inName = s.inputNames.firstOrNull { it.contains("image") }
+                        ?: s.inputNames.first()
+                    val embOutName = s.outputNames.firstOrNull { it.contains("embed") } ?: "image_embed"
+                    val f0OutName = s.outputNames.firstOrNull { it.contains("0") } ?: "high_res_feats_0"
+                    val f1OutName = s.outputNames.firstOrNull { it.contains("1") } ?: "high_res_feats_1"
 
-                        imgBuf.rewind()
-                        OnnxTensor.createTensor(env, imgBuf, imgShape).use { imgTensor ->
-                            session.run(mapOf(inName to imgTensor)).use { results ->
-                                val tEmb = results.get(embOutName).orElse(results[2]) as OnnxTensor
-                                val tF0 = results.get(f0OutName).orElse(results[0]) as OnnxTensor
-                                val tF1 = results.get(f1OutName).orElse(results[1]) as OnnxTensor
-                                embShape = tEmb.info.shape
-                                f0Shape = tF0.info.shape
-                                f1Shape = tF1.info.shape
-                                writeFloatBytes(embFile, tEmb.byteBuffer)
-                                writeFloatBytes(f0File, tF0.byteBuffer)
-                                writeFloatBytes(f1File, tF1.byteBuffer)
-                            }
+                    imgBuf.rewind()
+                    OnnxTensor.createTensor(env, imgBuf, imgShape).use { imgTensor ->
+                        s.run(mapOf(inName to imgTensor)).use { results ->
+                            val tEmb = results.get(embOutName).orElse(results[2]) as OnnxTensor
+                            val tF0 = results.get(f0OutName).orElse(results[0]) as OnnxTensor
+                            val tF1 = results.get(f1OutName).orElse(results[1]) as OnnxTensor
+                            embShape = tEmb.info.shape
+                            f0Shape = tF0.info.shape
+                            f1Shape = tF1.info.shape
+                            writeFloatBytes(embFile, tEmb.byteBuffer)
+                            writeFloatBytes(f0File, tF0.byteBuffer)
+                            writeFloatBytes(f1File, tF1.byteBuffer)
                         }
-                        val (jm, nm) = OnnxModelStore.measureMemorySnapshotMb()
-                        memNotes.add(OnnxModelStore.formatPeakMemory("SAM2-Enc", jm, nm))
                     }
+                    val (jm, nm) = OnnxModelStore.measureMemorySnapshotMb()
+                    memNotes.add(OnnxModelStore.formatPeakMemory("SAM2-Enc($usedEp)", jm, nm))
                 }
             }
             val encMs = ((System.nanoTime() - tEnc0) / 1_000_000L).coerceAtLeast(1L)
@@ -197,8 +197,9 @@ class Sam2SmallSegmenter(private val context: Context) {
             var bestStability = 0f
 
             OnnxModelStore.globalCoordinator.runExclusiveSession {
-                createOrtOptions().use { opts ->
-                    env.createSession(decFile.absolutePath, opts).use { session ->
+                val (session, usedEp) = openSessionWithXnnpackFallback(env, decFile.absolutePath)
+                backendLabel = usedEp
+                session.use { session ->
                         val embIn = session.inputNames.firstOrNull { it.contains("embed") } ?: "image_embed"
                         val f0In = session.inputNames.firstOrNull { it.contains("0") } ?: "high_res_feats_0"
                         val f1In = session.inputNames.firstOrNull { it.contains("1") } ?: "high_res_feats_1"
@@ -265,8 +266,7 @@ class Sam2SmallSegmenter(private val context: Context) {
                             }
                         }
                         val (jm, nm) = OnnxModelStore.measureMemorySnapshotMb()
-                        memNotes.add(OnnxModelStore.formatPeakMemory("SAM2-Dec", jm, nm))
-                    }
+                        memNotes.add(OnnxModelStore.formatPeakMemory("SAM2-Dec($usedEp)", jm, nm))
                 }
             }
             val decMs = ((System.nanoTime() - tDec0) / 1_000_000L).coerceAtLeast(1L)
@@ -304,12 +304,21 @@ class Sam2SmallSegmenter(private val context: Context) {
         }
     }
 
-    private fun createOrtOptions(): OrtSession.SessionOptions {
-        return OrtSession.SessionOptions().apply {
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            setIntraOpNumThreads(4)
-            setInterOpNumThreads(1)
-            backendLabel = "CPU-ARM64"
+    private fun openSessionWithXnnpackFallback(
+        env: OrtEnvironment,
+        modelPath: String
+    ): Pair<OrtSession, String> {
+        val xnn = runCatching {
+            val created = com.velaraw.camera.ml.OrtSessionFactory.createAcceleratedOptions(intraOpThreads = 4, preferXnnpack = true)
+            created.options.use { opts ->
+                env.createSession(modelPath, opts) to created.backendLabel
+            }
+        }
+        return xnn.getOrElse {
+            val cpu = com.velaraw.camera.ml.OrtSessionFactory.createCpuOnlyOptions(intraOpThreads = 4)
+            cpu.options.use { opts ->
+                env.createSession(modelPath, opts) to cpu.backendLabel
+            }
         }
     }
 

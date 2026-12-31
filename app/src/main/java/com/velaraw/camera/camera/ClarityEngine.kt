@@ -1,5 +1,8 @@
 package com.velaraw.camera.camera
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlin.math.abs
 import kotlin.math.exp
 
@@ -183,7 +186,7 @@ object ClarityEngine {
 
     /**
      * Strong 5×5 edge-aware cross-bilateral filter applied strictly to Cb/Cr guided by Y.
-     * Leaves Y completely untouched (zero skin smoothing, zero loss of hair/fabric detail).
+     * Parallelized across CPU row bands when `h >= 64` (zero per-pixel allocation, leaves Y untouched).
      */
     fun denoiseChromaPreserveLuma(
         y: FloatArray,
@@ -195,7 +198,7 @@ object ClarityEngine {
         h: Int
     ) {
         val invTwoSigmaLuma2 = 1f / (2f * 0.085f * 0.085f)
-        val invTwoSigmaSpace2 = 1f / (2f * 1.85f * 1.85f)
+        val invTwoSigmaSpace2 = 1f / (2f * 1.95f * 1.95f)
         val spaceW = FloatArray(25)
         for (dy in -2..2) {
             for (dx in -2..2) {
@@ -203,33 +206,53 @@ object ClarityEngine {
             }
         }
 
-        for (py in 0 until h) {
-            val row = py * w
-            for (px in 0 until w) {
-                val ci = row + px
-                val cy = y[ci]
-                var sCb = cbIn[ci]
-                var sCr = crIn[ci]
-                var wSum = 1.0f
+        fun processRows(yStart: Int, yEnd: Int) {
+            for (py in yStart until yEnd) {
+                val row = py * w
+                for (px in 0 until w) {
+                    val ci = row + px
+                    val cy = y[ci]
+                    // Boost chroma smoothing gently in shadows (< 0.25 luma) to kill purple/green blotches.
+                    val shadowBoost = if (cy < 0.25f) 1.55f else 1.0f
+                    val invL2 = invTwoSigmaLuma2 / (shadowBoost * shadowBoost)
+                    var sCb = cbIn[ci]
+                    var sCr = crIn[ci]
+                    var wSum = 1.0f
 
-                for (dy in -2..2) {
-                    val ny = (py + dy).coerceIn(0, h - 1)
-                    val nRow = ny * w
-                    val sRow = (dy + 2) * 5
-                    for (dx in -2..2) {
-                        if (dx == 0 && dy == 0) continue
-                        val nx = (px + dx).coerceIn(0, w - 1)
-                        val ni = nRow + nx
-                        val dl = y[ni] - cy
-                        val wRange = exp(-(dl * dl) * invTwoSigmaLuma2)
-                        val wgt = spaceW[sRow + dx + 2] * wRange
-                        sCb += cbIn[ni] * wgt
-                        sCr += crIn[ni] * wgt
-                        wSum += wgt
+                    for (dy in -2..2) {
+                        val ny = (py + dy).coerceIn(0, h - 1)
+                        val nRow = ny * w
+                        val sRow = (dy + 2) * 5
+                        for (dx in -2..2) {
+                            if (dx == 0 && dy == 0) continue
+                            val nx = (px + dx).coerceIn(0, w - 1)
+                            val ni = nRow + nx
+                            val dl = y[ni] - cy
+                            val wRange = exp(-(dl * dl) * invL2)
+                            val wgt = spaceW[sRow + dx + 2] * wRange
+                            sCb += cbIn[ni] * wgt
+                            sCr += crIn[ni] * wgt
+                            wSum += wgt
+                        }
                     }
+                    cbOut[ci] = sCb / wSum
+                    crOut[ci] = sCr / wSum
                 }
-                cbOut[ci] = sCb / wSum
-                crOut[ci] = sCr / wSum
+            }
+        }
+
+        val cores = Runtime.getRuntime().availableProcessors().coerceIn(1, 6)
+        if (h < 64 || cores <= 1) {
+            processRows(0, h)
+        } else {
+            val chunk = (h + cores - 1) / cores
+            runBlocking(Dispatchers.Default) {
+                val jobs = (0 until cores).mapNotNull { c ->
+                    val s = c * chunk
+                    val e = minOf(s + chunk, h)
+                    if (s >= e) null else launch { processRows(s, e) }
+                }
+                jobs.forEach { it.join() }
             }
         }
     }

@@ -18,11 +18,11 @@ import kotlin.math.abs
 
 /**
  * Maximum-quality sequential depth & segmentation orchestrator:
- * 1. **Apple Depth Pro Split Mobile (`1536×1536 q4f16`)** (default) with automatic fallback to
- *    Fast Depth (`Depth Anything V2 Small Q8`) on low storage or runtime error.
+ * 1. **Apple Depth Pro 2-S Dynamic INT8** (`64.9 MB`, single-pass metric depth + `focallength_px`)
+ *    with guaranteed `try/catch (Throwable)` fallback to Fast Depth (`Depth Anything V2 Small Q8`).
  * 2. **Meta SAM 2.1 Hiera-Small (FP32 split)** universal tap-to-focus segmenter with ML Kit fallback.
  * 3. Strictly max 1 active ONNX `OrtSession` at any instant via [com.velaraw.camera.ml.OnnxModelStore].
- * 4. RGB Fast Guided Filter fused with Apple Depth Pro depth edges for strand-level hair precision.
+ * 4. RGB Fast Guided Filter fused with Depth Pro 2-S edges for strand-level hair precision.
  */
 class PortraitDepthEngine(private val context: Context? = null) {
 
@@ -46,19 +46,22 @@ class PortraitDepthEngine(private val context: Context? = null) {
         val guidedFilterMs: Long = 0L,
         val cocMs: Long = 0L,
         val backendLabel: String = "CPU",
-        val usedEdgeSam: Boolean = false, // kept for checkpoint compat; true when SAM 2.1 Small succeeded
+        val usedEdgeSam: Boolean = false, // true when SAM 2.1 Small succeeded
         val edgeSamMs: Long = 0L,
         val edgeSamTelemetry: String = "Fallback (ML Kit)",
         val positivePromptNorm: Pair<Float, Float>? = null,
         val negativePromptsNorm: List<Pair<Float, Float>> = emptyList(),
-        val usedDepthPro: Boolean = false,
+        val usedDepthPro: Boolean = false, // true when Apple Depth Pro 2-S INT8 succeeded
         val depthProImageMs: Long = 0L,
         val depthProPatchMs: Long = 0L,
         val depthProDecoderMs: Long = 0L,
         val depthProBatchK: Int = 0,
         val sam2EncoderMs: Long = 0L,
         val sam2DecoderMs: Long = 0L,
-        val peakMemoryReport: String = ""
+        val peakMemoryReport: String = "",
+        val depthPro2FocalPx: Float = 0f,
+        val sam2MaskCoveragePct: Float = 0f,
+        val fallbackErrorNote: String? = null
     ) {
         fun toGrayscaleBitmap(): Bitmap {
             val useMap = if (cocMap.size == width * height) cocMap else null
@@ -103,7 +106,10 @@ class PortraitDepthEngine(private val context: Context? = null) {
         val depthProBatchK: Int = 0,
         val sam2EncoderMs: Long = 0L,
         val sam2DecoderMs: Long = 0L,
-        val peakMemoryReport: String = ""
+        val peakMemoryReport: String = "",
+        val depthPro2FocalPx: Float = 0f,
+        val sam2MaskCoveragePct: Float = 0f,
+        val fallbackErrorNote: String? = null
     )
 
     private val cacheLock = Any()
@@ -113,8 +119,8 @@ class PortraitDepthEngine(private val context: Context? = null) {
         }
     }
 
-    private val depthProEstimator: DepthProSplitEstimator? =
-        context?.let { DepthProSplitEstimator(it.applicationContext) }
+    private val depthPro2Estimator: DepthPro2Estimator? =
+        context?.let { DepthPro2Estimator(it.applicationContext) }
 
     private val monocularEstimator: MonocularDepthEstimator? =
         context?.let { MonocularDepthEstimator(it.applicationContext) }
@@ -125,8 +131,8 @@ class PortraitDepthEngine(private val context: Context? = null) {
     val modelStatus: StateFlow<MonocularDepthEstimator.EngineStatus>?
         get() = monocularEstimator?.status
 
-    val depthProStatus: StateFlow<DepthProSplitEstimator.EngineStatus>?
-        get() = depthProEstimator?.status
+    val depthProStatus: StateFlow<DepthPro2Estimator.EngineStatus>?
+        get() = depthPro2Estimator?.status
 
     val edgeSamStatus: StateFlow<Sam2SmallSegmenter.EngineStatus>?
         get() = sam2Segmenter?.status
@@ -139,9 +145,9 @@ class PortraitDepthEngine(private val context: Context? = null) {
     }
 
     suspend fun warmupDepthModel(): MonocularDepthEstimator.EngineStatus? {
-        depthProEstimator?.warmupAndReportStatus()
-        sam2Segmenter?.warmupAndReportStatus()
-        return monocularEstimator?.warmupAndReportStatus()
+        runCatching { depthPro2Estimator?.warmupAndReportStatus() }
+        runCatching { sam2Segmenter?.warmupAndReportStatus() }
+        return runCatching { monocularEstimator?.warmupAndReportStatus() }.getOrNull()
     }
 
     fun clearCacheEntry(cacheKey: String) {
@@ -195,79 +201,89 @@ class PortraitDepthEngine(private val context: Context? = null) {
 
         val scratchDir = workDir ?: File(context?.cacheDir ?: File("."), "vela_tmp_${System.nanoTime()}").also { it.mkdirs() }
         val memNotes = ArrayList<String>(2)
+        val fallbackNotes = ArrayList<String>()
 
         try {
-            // (a) Primary depth: Apple Depth Pro Split Mobile (1536px q4f16); fallback: Fast DA-V2.
+            // (a) Primary depth: Apple Depth Pro 2-S Dynamic INT8 (single-pass UINT8); fallback: Fast DA-V2.
             var rawDepthVals: FloatArray? = null
-            var usedDepthPro = false
+            var usedDepthPro2 = false
             var usedMono = false
             var depthInfMs = 0L
-            var dpImgMs = 0L
-            var dpPatchMs = 0L
-            var dpDecMs = 0L
-            var dpBatchK = 0
+            var dp2FocalPx = 0f
             var backendLabel = "CPU"
             var depthTelemetry = "Fallback (ML Kit)"
 
-            if (depthQualityMode == DepthQualityMode.DEPTH_PRO_ULTRA && depthProEstimator != null) {
-                val dpOut = depthProEstimator.estimateDepth(
-                    uprightSource = workBitmap,
-                    targetW = w,
-                    targetH = h,
-                    workDir = scratchDir
-                )
-                if (dpOut != null) {
-                    rawDepthVals = dpOut.values
-                    usedDepthPro = true
-                    usedMono = true
-                    depthInfMs = dpOut.timings.totalMs
-                    dpImgMs = dpOut.timings.imageEncoderMs
-                    dpPatchMs = dpOut.timings.patchEncoderMs
-                    dpDecMs = dpOut.timings.decoderMs
-                    dpBatchK = dpOut.timings.patchBatchSizeUsed
-                    backendLabel = dpOut.backendLabel
-                    depthTelemetry = depthProEstimator.status.value.formatTelemetry()
-                    if (dpOut.timings.peakMemoryReport.isNotBlank()) memNotes.add(dpOut.timings.peakMemoryReport)
+            if (depthQualityMode == DepthQualityMode.DEPTH_PRO_ULTRA && depthPro2Estimator != null) {
+                try {
+                    val dpOut = depthPro2Estimator.estimateDepth(
+                        uprightSource = workBitmap,
+                        targetW = w,
+                        targetH = h
+                    )
+                    if (dpOut != null) {
+                        rawDepthVals = dpOut.inverseDepthNorm
+                        usedDepthPro2 = true
+                        usedMono = true
+                        depthInfMs = dpOut.inferenceMs
+                        dp2FocalPx = dpOut.focalLengthPx
+                        backendLabel = dpOut.backendLabel
+                        depthTelemetry = depthPro2Estimator.status.value.formatTelemetry()
+                        if (dpOut.peakMemoryReport.isNotBlank()) memNotes.add(dpOut.peakMemoryReport)
+                    } else {
+                        fallbackNotes.add("DepthPro2 returned null: ${depthPro2Estimator.status.value.detail}")
+                    }
+                } catch (t: Throwable) {
+                    fallbackNotes.add("DepthPro2 ${t.javaClass.simpleName}: ${t.message?.take(64) ?: "err"}")
                 }
             }
 
             if (rawDepthVals == null) {
-                val monoDepth = monocularEstimator?.estimateDepth(
-                    uprightSource = workBitmap,
-                    targetW = w,
-                    targetH = h,
-                    longEdgeInput = depthInputLongEdge
-                )
-                if (monoDepth != null) {
-                    rawDepthVals = monoDepth.values
-                    usedMono = true
-                    depthInfMs = monoDepth.inferenceMs
-                    backendLabel = monoDepth.backendLabel
-                    val prefix = if (depthQualityMode == DepthQualityMode.DEPTH_PRO_ULTRA) "Fallback -> " else ""
-                    depthTelemetry = "$prefix${monocularEstimator?.status?.value?.formatTelemetry() ?: "Fast DA-V2"}"
-                } else {
-                    depthTelemetry = depthProEstimator?.status?.value?.formatTelemetry()
-                        ?: monocularEstimator?.status?.value?.formatTelemetry()
-                        ?: "Fallback (ML Kit)"
+                try {
+                    val monoDepth = monocularEstimator?.estimateDepth(
+                        uprightSource = workBitmap,
+                        targetW = w,
+                        targetH = h,
+                        longEdgeInput = depthInputLongEdge
+                    )
+                    if (monoDepth != null) {
+                        rawDepthVals = monoDepth.values
+                        usedMono = true
+                        depthInfMs = monoDepth.inferenceMs
+                        backendLabel = monoDepth.backendLabel
+                        val prefix = if (depthQualityMode == DepthQualityMode.DEPTH_PRO_ULTRA) "Fallback -> " else ""
+                        depthTelemetry = "$prefix${monocularEstimator?.status?.value?.formatTelemetry() ?: "Fast DA-V2"}"
+                    } else {
+                        depthTelemetry = depthPro2Estimator?.status?.value?.formatTelemetry()
+                            ?: monocularEstimator?.status?.value?.formatTelemetry()
+                            ?: "Fallback (ML Kit)"
+                    }
+                } catch (t: Throwable) {
+                    fallbackNotes.add("DA-V2 ${t.javaClass.simpleName}: ${t.message?.take(64) ?: "err"}")
+                    depthTelemetry = "Fallback (ML Kit · ${t.javaClass.simpleName})"
                 }
             }
 
-            // (b) Smooth depth via RGB Guided Filter (gentle radius for 1536px Depth Pro to preserve crisp hair edges).
+            // (b) Smooth depth via RGB Guided Filter (gentle radius for sharp Depth Pro 2-S hair edges).
             val tGuidedDepth0 = System.nanoTime()
             val smoothDepth: FloatArray? = if (rawDepthVals != null) {
-                GuidedFilterRefiner.refine(
-                    guideBitmap = workBitmap,
-                    rawMask = rawDepthVals,
-                    width = w,
-                    height = h,
-                    strength = if (usedDepthPro) 0.55f else 1.0f,
-                    radiusOverride = if (usedDepthPro) 6 else 14,
-                    epsOverride = if (usedDepthPro) 0.004f else 0.008f
-                )
+                try {
+                    GuidedFilterRefiner.refine(
+                        guideBitmap = workBitmap,
+                        rawMask = rawDepthVals,
+                        width = w,
+                        height = h,
+                        strength = if (usedDepthPro2) 0.55f else 1.0f,
+                        radiusOverride = if (usedDepthPro2) 6 else 14,
+                        epsOverride = if (usedDepthPro2) 0.004f else 0.008f
+                    )
+                } catch (t: Throwable) {
+                    fallbackNotes.add("DepthGuidedFilter ${t.javaClass.simpleName}")
+                    rawDepthVals
+                }
             } else null
             val guidedDepthMs = ((System.nanoTime() - tGuidedDepth0) / 1_000_000L).coerceAtLeast(0L)
 
-            val faceBounds = findPrimaryFaceBounds(workBitmap, w, h)
+            val faceBounds = runCatching { findPrimaryFaceBounds(workBitmap, w, h) }.getOrNull()
             val promptNorm = tapFocusNorm?.let { (tx, ty) ->
                 tx.coerceIn(0.04f, 0.96f) to ty.coerceIn(0.04f, 0.96f)
             } ?: Sam2SmallSegmenter.selectAutoPromptPoint(faceBounds, smoothDepth, w, h)
@@ -283,66 +299,89 @@ class PortraitDepthEngine(private val context: Context? = null) {
             var sam2TotalMs = 0L
             var usedMlKit = false
             var rawSegMask: FloatArray? = null
+            var maskCoveragePct = 0f
 
-            val samOut = sam2Segmenter?.segmentWithPrompt(
-                uprightSource = workBitmap,
-                positiveNorm = promptNorm,
-                negativeNorms = negPrompts,
-                targetW = w,
-                targetH = h,
-                workDir = scratchDir
-            )
-            if (samOut != null) {
-                val mask = samOut.probabilityMask
-                var sum = 0f
-                for (v in mask) sum += v
-                val mean = sum / mask.size.coerceAtLeast(1)
-                if (mean in 0.012f..0.96f) {
-                    usedSam2 = true
-                    sam2EncMs = samOut.encoderMs
-                    sam2DecMs = samOut.decoderMs
-                    sam2TotalMs = samOut.totalMs
-                    rawSegMask = mask
-                    if (samOut.peakMemoryReport.isNotBlank()) memNotes.add(samOut.peakMemoryReport)
+            try {
+                val samOut = sam2Segmenter?.segmentWithPrompt(
+                    uprightSource = workBitmap,
+                    positiveNorm = promptNorm,
+                    negativeNorms = negPrompts,
+                    targetW = w,
+                    targetH = h,
+                    workDir = scratchDir
+                )
+                if (samOut != null) {
+                    val mask = samOut.probabilityMask
+                    var sum = 0f
+                    for (v in mask) sum += v
+                    val mean = sum / mask.size.coerceAtLeast(1)
+                    if (mean in 0.012f..0.96f) {
+                        usedSam2 = true
+                        sam2EncMs = samOut.encoderMs
+                        sam2DecMs = samOut.decoderMs
+                        sam2TotalMs = samOut.totalMs
+                        rawSegMask = mask
+                        maskCoveragePct = (mean * 100f).coerceIn(0f, 100f)
+                        if (samOut.peakMemoryReport.isNotBlank()) memNotes.add(samOut.peakMemoryReport)
+                    } else {
+                        fallbackNotes.add("SAM2 degenerate coverage ${(mean * 100f).toInt()}%")
+                    }
+                } else if (sam2Segmenter != null) {
+                    fallbackNotes.add("SAM2 fallback: ${sam2Segmenter.status.value.detail}")
                 }
+            } catch (t: Throwable) {
+                fallbackNotes.add("SAM2 ${t.javaClass.simpleName}: ${t.message?.take(64) ?: "err"}")
             }
 
             if (!usedSam2) {
-                rawSegMask = runCatching {
+                rawSegMask = try {
                     val input = InputImage.fromBitmap(workBitmap, 0)
                     val result = segmenter.process(input).await()
-                    val maskBuf = result.foregroundConfidenceMask ?: return@runCatching null
-                    maskBuf.rewind()
-                    val arr = FloatArray(w * h)
-                    val limit = minOf(arr.size, maskBuf.remaining())
-                    var sum = 0f
-                    for (i in 0 until limit) {
-                        val v = maskBuf.get().coerceIn(0f, 1f)
-                        arr[i] = v
-                        sum += v
+                    val maskBuf = result.foregroundConfidenceMask
+                    if (maskBuf == null) {
+                        null
+                    } else {
+                        maskBuf.rewind()
+                        val arr = FloatArray(w * h)
+                        val limit = minOf(arr.size, maskBuf.remaining())
+                        var sum = 0f
+                        for (i in 0 until limit) {
+                            val v = maskBuf.get().coerceIn(0f, 1f)
+                            arr[i] = v
+                            sum += v
+                        }
+                        val mean = sum / arr.size.coerceAtLeast(1)
+                        if (mean in 0.025f..0.94f) {
+                            usedMlKit = true
+                            maskCoveragePct = (mean * 100f).coerceIn(0f, 100f)
+                            arr
+                        } else null
                     }
-                    val mean = sum / arr.size.coerceAtLeast(1)
-                    if (mean in 0.025f..0.94f) {
-                        usedMlKit = true
-                        arr
-                    } else null
-                }.getOrNull()
+                } catch (t: Throwable) {
+                    fallbackNotes.add("MLKit ${t.javaClass.simpleName}")
+                    null
+                }
             }
             val segMs = ((System.nanoTime() - tSeg0) / 1_000_000L).coerceAtLeast(0L)
 
-            // (d) RGB Fast Guided Filter + Apple Depth Pro depth-edge fusion for strand-level hair/mirror precision.
+            // (d) RGB Fast Guided Filter + Apple Depth Pro 2-S edge fusion for strand-level hair precision.
             val tGuidedMatte0 = System.nanoTime()
             val rgbGuidedMatte: FloatArray? = if (rawSegMask != null && (usedSam2 || usedMlKit)) {
-                GuidedFilterRefiner.refine(
-                    guideBitmap = workBitmap,
-                    rawMask = rawSegMask,
-                    width = w,
-                    height = h,
-                    strength = edgeRefinementStrength
-                )
+                try {
+                    GuidedFilterRefiner.refine(
+                        guideBitmap = workBitmap,
+                        rawMask = rawSegMask,
+                        width = w,
+                        height = h,
+                        strength = edgeRefinementStrength
+                    )
+                } catch (t: Throwable) {
+                    fallbackNotes.add("MatteGuidedFilter ${t.javaClass.simpleName}")
+                    rawSegMask
+                }
             } else null
 
-            val refinedMatte: FloatArray? = if (rgbGuidedMatte != null && smoothDepth != null && usedDepthPro) {
+            val refinedMatte: FloatArray? = if (rgbGuidedMatte != null && smoothDepth != null && usedDepthPro2) {
                 val zCenter = resolveFocalDepth(faceBounds, smoothDepth, rgbGuidedMatte, w, h, tapFocusNorm)
                 fuseMatteWithDepthProEdges(rgbGuidedMatte, smoothDepth, zCenter)
             } else {
@@ -382,14 +421,17 @@ class PortraitDepthEngine(private val context: Context? = null) {
                 sam2Telemetry = segTelemetry,
                 positivePromptNorm = promptNorm,
                 negativePromptsNorm = negPrompts,
-                usedDepthPro = usedDepthPro,
-                depthProImageMs = dpImgMs,
-                depthProPatchMs = dpPatchMs,
-                depthProDecoderMs = dpDecMs,
-                depthProBatchK = dpBatchK,
+                usedDepthPro = usedDepthPro2,
+                depthProImageMs = if (usedDepthPro2) depthInfMs else 0L,
+                depthProPatchMs = 0L,
+                depthProDecoderMs = 0L,
+                depthProBatchK = if (usedDepthPro2) 1 else 0,
                 sam2EncoderMs = sam2EncMs,
                 sam2DecoderMs = sam2DecMs,
-                peakMemoryReport = memNotes.joinToString(" | ")
+                peakMemoryReport = memNotes.joinToString(" | "),
+                depthPro2FocalPx = dp2FocalPx,
+                sam2MaskCoveragePct = maskCoveragePct,
+                fallbackErrorNote = fallbackNotes.takeIf { it.isNotEmpty() }?.joinToString("; ")
             )
 
             if (cacheKey != null) {
@@ -522,8 +564,38 @@ class PortraitDepthEngine(private val context: Context? = null) {
             depthProBatchK = cached.depthProBatchK,
             sam2EncoderMs = cached.sam2EncoderMs,
             sam2DecoderMs = cached.sam2DecoderMs,
-            peakMemoryReport = cached.peakMemoryReport
+            peakMemoryReport = cached.peakMemoryReport,
+            depthPro2FocalPx = cached.depthPro2FocalPx,
+            sam2MaskCoveragePct = cached.sam2MaskCoveragePct,
+            fallbackErrorNote = cached.fallbackErrorNote
         )
+    }
+
+    companion object {
+        /**
+         * Pure-Kotlin guaranteed fallback seam (JVM unit-testable): catches ANY [Throwable]
+         * including [OutOfMemoryError] from Ultra depth, records the exact failure message,
+         * and immediately invokes [runFallback] so a model error NEVER drops a user photo.
+         */
+        fun <T> runUltraWithGuaranteedFallback(
+            runUltra: () -> T?,
+            runFallback: () -> T?,
+            onErrorRecorded: (String) -> Unit
+        ): T? {
+            val ultraRes = try {
+                runUltra()
+            } catch (t: Throwable) {
+                onErrorRecorded("UltraDepth ${t.javaClass.simpleName}: ${t.message?.take(80) ?: "err"}")
+                null
+            }
+            if (ultraRes != null) return ultraRes
+            return try {
+                runFallback()
+            } catch (t: Throwable) {
+                onErrorRecorded("FallbackDepth ${t.javaClass.simpleName}: ${t.message?.take(80) ?: "err"}")
+                null
+            }
+        }
     }
 
     /**

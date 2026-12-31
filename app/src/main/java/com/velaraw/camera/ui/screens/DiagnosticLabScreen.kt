@@ -340,22 +340,25 @@ fun DiagnosticLabScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    BasicText("DEPTH PRO, SAM 2.1 & DUAL LUT AUDIT", style = typo.sectionHeader.copy(color = colors.sectionHeaderText))
+                    BasicText("DEPTH PRO 2-S, SAM 2.1 & DUAL LUT AUDIT", style = typo.sectionHeader.copy(color = colors.sectionHeaderText))
                     LabRow("Classification", snap.resolutionClass.badge)
                     LabRow("Source Stream", snap.sourceResolutionLabel)
                     LabRow("Output Canvas", snap.outputResolutionLabel)
                     LabRow(
-                        "HDR+ Burst Frames",
-                        "${t.framesMerged.coerceAtLeast(snap.framesMerged)} normal + ${t.hdrShortFramesMerged} short merged / ${t.framesRejected} rejected"
+                        "HDR+ Burst & Boost",
+                        "${t.framesMerged.coerceAtLeast(snap.framesMerged)}+${t.hdrShortFramesMerged} merged / ${t.framesRejected} rej · boost ${t.postRawSensitivityBoost}"
                     )
                     if (snap.fallbackReason != null) {
-                        LabRow("SR Fallback", snap.fallbackReason)
+                        LabRow("Fallbacks / Notes", snap.fallbackReason)
                     }
                     LabRow("Focal Depth z", String.format(java.util.Locale.US, "%.3f", snap.focalDepth))
                     LabRow("Aperture", "Used ${ApertureStops.format(snap.appliedAperture)} · Rec ${ApertureStops.format(snap.recommendedAperture)}")
                     LabRow("Gravity Lock", snap.orientationSummary)
                     LabRow("Depth Engine", snap.depthEngineTelemetry)
-                    LabRow("Segmentation Engine", snap.edgeSamTelemetry)
+                    if (t.depthPro2FocalPx > 0f) {
+                        LabRow("Depth Pro 2-S Focal", String.format(java.util.Locale.US, "%.0f px", t.depthPro2FocalPx))
+                    }
+                    LabRow("Segmentation Engine", "${snap.edgeSamTelemetry} · cov ${String.format(java.util.Locale.US, "%.1f%%", t.sam2MaskCoveragePct)}")
                     snap.positivePromptNorm?.let { (px, py) ->
                         LabRow("Tap Prompt (+1)", String.format(java.util.Locale.US, "(%.3f, %.3f) · %d bg (-0)", px, py, snap.negativePromptsNorm.size))
                     }
@@ -365,6 +368,7 @@ fun DiagnosticLabScreen(
                     LabRow("48-Zone WB Grid", snap.wbGridTelemetry)
                     LabRow("Subject .cube LUT", snap.subjectLutName.ifBlank { t.subjectLutName }.ifBlank { "Built-in HNCS" })
                     LabRow("Background .cube LUT", snap.backgroundLutName.ifBlank { t.backgroundLutName }.ifBlank { "Built-in Hasselblad" })
+                    LabRow("RAW vs LUMO ΔRGB", String.format(java.util.Locale.US, "%.4f mean", t.rawVsLumoMeanDelta))
                     snap.rawOutputInfo?.let { LabRow("RAW Portrait", it) }
                     snap.lumoOutputInfo?.let { LabRow("LUMO Portrait", it) }
                 }
@@ -381,17 +385,11 @@ fun DiagnosticLabScreen(
                     LabRow("Camera2 Capture", "${t.captureMs} ms")
                     LabRow("RAW DNG Save", "${t.rawSaveMs} ms")
                     LabRow("Fast Preview Ready", "${t.previewReadyMs} ms")
-                    LabRow("HDR+ Bayer SR Merge", "${t.srMergeMs} ms")
+                    LabRow("HDR+ Bayer Merge/Demosaic", "${t.srMergeMs} ms")
                     LabRow("PSF Deconvolution", "${t.psfDeconvMs} ms")
                     LabRow("YCbCr Chroma Denoise", "${t.chromaDenoiseMs} ms")
-                    LabRow("Dual-Scale Micro-Contrast", "${t.microContrastMs} ms")
-                    if (t.depthProImageMs > 0L || t.depthProPatchMs > 0L) {
-                        LabRow("Depth Pro image.onnx", "${t.depthProImageMs} ms")
-                        LabRow("Depth Pro patch.onnx (K=${t.depthProBatchK})", "${t.depthProPatchMs} ms")
-                        LabRow("Depth Pro decoder.onnx", "${t.depthProDecoderMs} ms")
-                    } else {
-                        LabRow("Depth Inference (${t.depthBackendLabel})", "${t.depthInferenceMs} ms")
-                    }
+                    LabRow("Upscale + Micro-Contrast", "${t.microContrastMs} ms")
+                    LabRow("Depth Inference (${t.depthBackendLabel})", "${t.depthInferenceMs} ms")
                     if (t.sam2EncoderMs > 0L || t.sam2DecoderMs > 0L) {
                         LabRow("SAM 2.1 encoder.onnx", "${t.sam2EncoderMs} ms")
                         LabRow("SAM 2.1 decoder.onnx", "${t.sam2DecoderMs} ms")
@@ -400,9 +398,9 @@ fun DiagnosticLabScreen(
                     }
                     LabRow("RGB Guided Filter", "${t.guidedFilterMs} ms")
                     LabRow("CoC Computation", "${t.cocMs} ms")
-                    LabRow("Occlusion-Aware Bokeh", "${t.bokehRenderMs} ms")
-                    LabRow("Dual .cube LUT Grade", "${t.lumoGradeMs} ms")
-                    LabRow("Encode & Verified Save", "${t.encodeAndSaveMs} ms")
+                    LabRow("Bokeh (${t.bokehBackendLabel})", "${t.bokehRenderMs} ms")
+                    LabRow("Dual LUT (${t.lutBackendLabel})", "${t.lumoGradeMs} ms")
+                    LabRow("Concurrent JPEG Save", "${t.encodeAndSaveMs} ms")
                     LabRow("Total Final Wall Time", String.format(java.util.Locale.US, "%.2f s", t.totalFinalMs / 1000f))
                     LabRow("Thermal State", t.thermalStatusLabel)
                 }

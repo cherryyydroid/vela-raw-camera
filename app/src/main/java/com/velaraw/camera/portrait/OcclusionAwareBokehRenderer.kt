@@ -2,6 +2,11 @@ package com.velaraw.camera.portrait
 
 import android.graphics.Bitmap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.exp
@@ -244,10 +249,18 @@ object OcclusionAwareBokehRenderer {
         fStop: Float,
         focalDepth: Float = depth.focalDepth,
         maxBokehEdge: Int = 1536
-    ): Bitmap = withContext(Dispatchers.Default) {
+    ): Bitmap = renderPortraitFullQualityWithBackend(sharpSource, depth, fStop, focalDepth, maxBokehEdge).first
+
+    suspend fun renderPortraitFullQualityWithBackend(
+        sharpSource: Bitmap,
+        depth: PortraitDepthEngine.DepthResult,
+        fStop: Float,
+        focalDepth: Float = depth.focalDepth,
+        maxBokehEdge: Int = 1536
+    ): Pair<Bitmap, String> = withContext(Dispatchers.Default) {
         val blurFactor = BokehRenderer.apertureToBlurFactor(fStop)
         if (blurFactor <= 0.02f) {
-            return@withContext sharpSource.copy(Bitmap.Config.ARGB_8888, true)
+            return@withContext sharpSource.copy(Bitmap.Config.ARGB_8888, true) to "Bypass (f/16)"
         }
 
         val fullW = sharpSource.width
@@ -269,74 +282,118 @@ object OcclusionAwareBokehRenderer {
             bh
         )
 
-        // Render tiled occlusion-aware bokeh field with overlap >= maxRadius + 16px (zero tile seams).
-        val bokehBitmap = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
-        val fgCoverageFull = ByteArray(bw * bh)
+        // Fast path: Adreno 619 GPU OpenGL ES 3.0 offscreen EGL shader!
+        var bokehBitmap: Bitmap? = null
+        var fgCoverageFull: ByteArray? = null
+        var usedBackend = "GLES30-GPU"
         try {
-            var ty = 0
-            while (ty < bh) {
-                val coreH = (bh - ty).coerceAtMost(TILE_CORE)
-                val py0 = (ty - pad).coerceAtLeast(0)
-                val py1 = (ty + coreH + pad).coerceAtMost(bh)
-                val pH = py1 - py0
-
-                var tx = 0
-                while (tx < bw) {
-                    val coreW = (bw - tx).coerceAtMost(TILE_CORE)
-                    val px0 = (tx - pad).coerceAtLeast(0)
-                    val px1 = (tx + coreW + pad).coerceAtMost(bw)
-                    val pW = px1 - px0
-
-                    val tileSrc = IntArray(pW * pH)
-                    workSrc.getPixels(tileSrc, 0, pW, px0, py0, pW, pH)
-
-                    val tileDepth = FloatArray(pW * pH)
-                    val tileMatte = FloatArray(pW * pH)
-                    val tileFgCov = ByteArray(pW * pH)
-                    for (r in 0 until pH) {
-                        val srcRow = (py0 + r) * bw + px0
-                        val dstRow = r * pW
-                        System.arraycopy(invDepthWork, srcRow, tileDepth, dstRow, pW)
-                        System.arraycopy(matteWork, srcRow, tileMatte, dstRow, pW)
-                    }
-
-                    val tileOut = renderOcclusionBufferLinear(
-                        srcArgb = tileSrc,
-                        inverseDepth = tileDepth,
-                        subjectMatte = tileMatte,
-                        width = pW,
-                        height = pH,
-                        focalDepth = focalDepth,
-                        fStop = fStop,
-                        maxRadiusPx = maxRadius,
-                        fgCoverageOut = tileFgCov
-                    )
-
-                    val cropX = tx - px0
-                    val cropY = ty - py0
-                    val coreOut = IntArray(coreW * coreH)
-                    for (r in 0 until coreH) {
-                        val srcOff = (cropY + r) * pW + cropX
-                        System.arraycopy(tileOut, srcOff, coreOut, r * coreW, coreW)
-                        System.arraycopy(tileFgCov, srcOff, fgCoverageFull, (ty + r) * bw + tx, coreW)
-                    }
-                    bokehBitmap.setPixels(coreOut, 0, coreW, tx, ty, coreW, coreH)
-                    tx += coreW
-                }
-                ty += coreH
+            val gpuRes = com.velaraw.camera.gpu.GlesPortraitProcessor.renderBokehFieldGles30(
+                workSrc = workSrc,
+                invDepth = invDepthWork,
+                subjectMatte = matteWork,
+                focalDepth = focalDepth,
+                fStop = fStop,
+                maxRadiusPx = maxRadius
+            )
+            if (gpuRes != null) {
+                bokehBitmap = gpuRes.first
+                fgCoverageFull = gpuRes.second
             }
-        } finally {
-            if (workSrc !== sharpSource && !workSrc.isRecycled) workSrc.recycle()
+        } catch (_: Throwable) {
+            bokehBitmap = null
         }
+
+        // Seamless fallback: parallel multi-core CPU tiled occlusion-aware linear-RGB bokeh.
+        if (bokehBitmap == null || fgCoverageFull == null) {
+            usedBackend = "CPU-Parallel"
+            val cpuBmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+            val cpuFgCov = ByteArray(bw * bh)
+            try {
+                val tileRows = ArrayList<Int>()
+                var tyInit = 0
+                while (tyInit < bh) {
+                    tileRows.add(tyInit)
+                    tyInit += TILE_CORE
+                }
+                val cpuCores = Runtime.getRuntime().availableProcessors().coerceIn(1, 6)
+                coroutineScope {
+                    val sem = Semaphore(cpuCores)
+                    tileRows.map { ty ->
+                        async(Dispatchers.Default) {
+                            sem.withPermit {
+                                val coreH = (bh - ty).coerceAtMost(TILE_CORE)
+                                val py0 = (ty - pad).coerceAtLeast(0)
+                                val py1 = (ty + coreH + pad).coerceAtMost(bh)
+                                val pH = py1 - py0
+                                var tx = 0
+                                while (tx < bw) {
+                                    val coreW = (bw - tx).coerceAtMost(TILE_CORE)
+                                    val px0 = (tx - pad).coerceAtLeast(0)
+                                    val px1 = (tx + coreW + pad).coerceAtMost(bw)
+                                    val pW = px1 - px0
+
+                                    val tileSrc = IntArray(pW * pH)
+                                    synchronized(workSrc) {
+                                        workSrc.getPixels(tileSrc, 0, pW, px0, py0, pW, pH)
+                                    }
+                                    val tileDepth = FloatArray(pW * pH)
+                                    val tileMatte = FloatArray(pW * pH)
+                                    val tileFgCov = ByteArray(pW * pH)
+                                    for (r in 0 until pH) {
+                                        val srcRow = (py0 + r) * bw + px0
+                                        val dstRow = r * pW
+                                        System.arraycopy(invDepthWork, srcRow, tileDepth, dstRow, pW)
+                                        System.arraycopy(matteWork, srcRow, tileMatte, dstRow, pW)
+                                    }
+                                    val tileOut = renderOcclusionBufferLinear(
+                                        srcArgb = tileSrc,
+                                        inverseDepth = tileDepth,
+                                        subjectMatte = tileMatte,
+                                        width = pW,
+                                        height = pH,
+                                        focalDepth = focalDepth,
+                                        fStop = fStop,
+                                        maxRadiusPx = maxRadius,
+                                        fgCoverageOut = tileFgCov
+                                    )
+                                    val cropX = tx - px0
+                                    val cropY = ty - py0
+                                    val coreOut = IntArray(coreW * coreH)
+                                    for (r in 0 until coreH) {
+                                        val srcOff = (cropY + r) * pW + cropX
+                                        System.arraycopy(tileOut, srcOff, coreOut, r * coreW, coreW)
+                                        System.arraycopy(tileFgCov, srcOff, cpuFgCov, (ty + r) * bw + tx, coreW)
+                                    }
+                                    synchronized(cpuBmp) {
+                                        cpuBmp.setPixels(coreOut, 0, coreW, tx, ty, coreW, coreH)
+                                    }
+                                    tx += coreW
+                                }
+                            }
+                        }
+                    }.awaitAll()
+                }
+                bokehBitmap = cpuBmp
+                fgCoverageFull = cpuFgCov
+            } catch (t: Throwable) {
+                if (!cpuBmp.isRecycled) cpuBmp.recycle()
+                if (workSrc !== sharpSource && !workSrc.isRecycled) workSrc.recycle()
+                return@withContext sharpSource.copy(Bitmap.Config.ARGB_8888, true) to "Fallback-Sharp (${t.javaClass.simpleName})"
+            }
+        }
+
+        if (workSrc !== sharpSource && !workSrc.isRecycled) workSrc.recycle()
+        val finalBokehBmp = bokehBitmap!!
+        val finalFgCov = fgCoverageFull!!
 
         if (bw == fullW && bh == fullH) {
-            return@withContext bokehBitmap
+            return@withContext finalBokehBmp to usedBackend
         }
 
-        // Composite full Level-0 crisp 24MP/32MP sharp subject & in-focus plane over bokehBitmap in 256-row strips!
+        // Composite full Level-0 crisp 24MP/32MP sharp subject & in-focus plane over bokehBitmap in parallel strips!
         val outBmp = Bitmap.createBitmap(fullW, fullH, Bitmap.Config.ARGB_8888)
-        val upscaledBokeh = Bitmap.createScaledBitmap(bokehBitmap, fullW, fullH, true)
-        if (!bokehBitmap.isRecycled) bokehBitmap.recycle()
+        val upscaledBokeh = Bitmap.createScaledBitmap(finalBokehBmp, fullW, fullH, true)
+        if (!finalBokehBmp.isRecycled) finalBokehBmp.recycle()
 
         val stripRows = 256.coerceAtMost(fullH)
         val sharpStrip = IntArray(fullW * stripRows)
@@ -345,6 +402,7 @@ object OcclusionAwareBokehRenderer {
         val dH = depth.height
         val dDepth = depth.refinedDepth ?: depth.depthMap
         val dMatte = depth.subjectMatte
+        val cpuCores = Runtime.getRuntime().availableProcessors().coerceIn(1, 6)
 
         try {
             var y = 0
@@ -352,42 +410,51 @@ object OcclusionAwareBokehRenderer {
                 val rows = (fullH - y).coerceAtMost(stripRows)
                 sharpSource.getPixels(sharpStrip, 0, fullW, 0, y, fullW, rows)
                 upscaledBokeh.getPixels(bokehStrip, 0, fullW, 0, y, fullW, rows)
+                val yBase = y
+                val chunk = (rows + cpuCores - 1) / cpuCores
+                coroutineScope {
+                    (0 until cpuCores).mapNotNull { cIdx ->
+                        val lyS = cIdx * chunk
+                        val lyE = minOf(lyS + chunk, rows)
+                        if (lyS >= lyE) return@mapNotNull null
+                        async(Dispatchers.Default) {
+                            for (ly in lyS until lyE) {
+                                val ny = (yBase + ly).toFloat() / (fullH - 1).coerceAtLeast(1)
+                                val fyBg = (ny * (bh - 1)).toInt().coerceIn(0, bh - 1)
+                                val fgRowOff = fyBg * bw
+                                val rowOff = ly * fullW
+                                for (x in 0 until fullW) {
+                                    val nx = x.toFloat() / (fullW - 1).coerceAtLeast(1)
+                                    val fxBg = (nx * (bw - 1)).toInt().coerceIn(0, bw - 1)
+                                    val fgCov = (finalFgCov[fgRowOff + fxBg].toInt() and 0xFF) / 255f
+                                    val alpha = if (dMatte != null && dMatte.size >= dW * dH) {
+                                        sampleBilinear(dMatte, dW, dH, nx, ny)
+                                    } else 0f
+                                    val z = sampleBilinear(dDepth, dW, dH, nx, ny)
+                                    val coc = computeSignedCoc(z, focalDepth, alpha, fStop)
+                                    val sharpMix = if (coc > 0.08f && alpha < 0.25f) {
+                                        0f
+                                    } else {
+                                        val focalSharp = (1f - smoothstep(0.01f, 0.14f, abs(coc)))
+                                        val baseSharp = maxOf(smoothstep(0.18f, 0.82f, alpha), focalSharp * (1f - smoothstep(0.08f, 0.35f, coc)))
+                                        baseSharp * (1f - fgCov).coerceIn(0f, 1f)
+                                    }
 
-                for (ly in 0 until rows) {
-                    val ny = (y + ly).toFloat() / (fullH - 1).coerceAtLeast(1)
-                    val fyBg = (ny * (bh - 1)).toInt().coerceIn(0, bh - 1)
-                    val fgRowOff = fyBg * bw
-                    val rowOff = ly * fullW
-                    for (x in 0 until fullW) {
-                        val nx = x.toFloat() / (fullW - 1).coerceAtLeast(1)
-                        val fxBg = (nx * (bw - 1)).toInt().coerceIn(0, bw - 1)
-                        val fgCov = (fgCoverageFull[fgRowOff + fxBg].toInt() and 0xFF) / 255f
-                        val alpha = if (dMatte != null && dMatte.size >= dW * dH) {
-                            sampleBilinear(dMatte, dW, dH, nx, ny)
-                        } else 0f
-                        val z = sampleBilinear(dDepth, dW, dH, nx, ny)
-                        val coc = computeSignedCoc(z, focalDepth, alpha, fStop)
-                        // Preserve Layer 3 foreground occluder scatter over sharp subject edges while keeping rest crisp 24MP!
-                        val sharpMix = if (coc > 0.08f && alpha < 0.25f) {
-                            0f
-                        } else {
-                            val focalSharp = (1f - smoothstep(0.01f, 0.14f, abs(coc)))
-                            val baseSharp = maxOf(smoothstep(0.18f, 0.82f, alpha), focalSharp * (1f - smoothstep(0.08f, 0.35f, coc)))
-                            baseSharp * (1f - fgCov).coerceIn(0f, 1f)
+                                    if (sharpMix >= 0.999f) {
+                                        bokehStrip[rowOff + x] = sharpStrip[rowOff + x]
+                                    } else if (sharpMix > 0.001f) {
+                                        val sp = sharpStrip[rowOff + x]
+                                        val bp = bokehStrip[rowOff + x]
+                                        val inv = 1f - sharpMix
+                                        val r = (((bp ushr 16) and 0xFF) * inv + ((sp ushr 16) and 0xFF) * sharpMix + 0.5f).toInt().coerceIn(0, 255)
+                                        val g = (((bp ushr 8) and 0xFF) * inv + ((sp ushr 8) and 0xFF) * sharpMix + 0.5f).toInt().coerceIn(0, 255)
+                                        val b = ((bp and 0xFF) * inv + (sp and 0xFF) * sharpMix + 0.5f).toInt().coerceIn(0, 255)
+                                        bokehStrip[rowOff + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                                    }
+                                }
+                            }
                         }
-
-                        if (sharpMix >= 0.999f) {
-                            bokehStrip[rowOff + x] = sharpStrip[rowOff + x]
-                        } else if (sharpMix > 0.001f) {
-                            val sp = sharpStrip[rowOff + x]
-                            val bp = bokehStrip[rowOff + x]
-                            val inv = 1f - sharpMix
-                            val r = (((bp ushr 16) and 0xFF) * inv + ((sp ushr 16) and 0xFF) * sharpMix + 0.5f).toInt().coerceIn(0, 255)
-                            val g = (((bp ushr 8) and 0xFF) * inv + ((sp ushr 8) and 0xFF) * sharpMix + 0.5f).toInt().coerceIn(0, 255)
-                            val b = ((bp and 0xFF) * inv + (sp and 0xFF) * sharpMix + 0.5f).toInt().coerceIn(0, 255)
-                            bokehStrip[rowOff + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-                        }
-                    }
+                    }.awaitAll()
                 }
                 outBmp.setPixels(bokehStrip, 0, fullW, 0, y, fullW, rows)
                 y += rows
@@ -395,7 +462,7 @@ object OcclusionAwareBokehRenderer {
         } finally {
             if (!upscaledBokeh.isRecycled) upscaledBokeh.recycle()
         }
-        outBmp
+        outBmp to usedBackend
     }
 
     /** Boosts bright specular light points in linear space to render crisp optical circular bokeh discs. */

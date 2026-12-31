@@ -96,30 +96,25 @@ class MonocularDepthEstimator(private val context: Context) {
             return null
         }
 
-        // Attempt 1: XNNPACK + ALL_OPT (fast on Snapdragon 695 ARM64 NEON when ops are supported).
+        // Attempt 1: XNNPACK (4T) + ALL_OPT (fast on Snapdragon 695 ARM64 NEON when ops are supported).
         val xnnAttempt = runCatching {
-            val opts = OrtSession.SessionOptions().apply {
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                setIntraOpNumThreads(4)
-                setInterOpNumThreads(1)
-                addXnnpack(emptyMap())
+            val created = com.velaraw.camera.ml.OrtSessionFactory.createAcceleratedOptions(intraOpThreads = 4, preferXnnpack = true)
+            created.options.use { opts ->
+                val session = env.createSession(modelFile.absolutePath, opts)
+                backendLabel = created.backendLabel
+                session
             }
-            val session = env.createSession(modelFile.absolutePath, opts)
-            backendLabel = "XNNPACK"
-            session
         }
 
         val createdSession = xnnAttempt.getOrElse {
-            // Attempt 2: Standard CPU ORT backend (handles DynamicQuantizeLinear graphs cleanly on all HALs).
+            // Attempt 2: Standard CPU ORT backend (ALL_OPT, 4T).
             val cpuAttempt = runCatching {
-                val opts = OrtSession.SessionOptions().apply {
-                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
-                    setIntraOpNumThreads(4)
-                    setInterOpNumThreads(1)
+                val created = com.velaraw.camera.ml.OrtSessionFactory.createCpuOnlyOptions(intraOpThreads = 4)
+                created.options.use { opts ->
+                    val session = env.createSession(modelFile.absolutePath, opts)
+                    backendLabel = created.backendLabel
+                    session
                 }
-                val session = env.createSession(modelFile.absolutePath, opts)
-                backendLabel = "CPU"
-                session
             }
             cpuAttempt.getOrElse { err ->
                 initFailed = true

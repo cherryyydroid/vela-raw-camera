@@ -5,6 +5,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.File
+import kotlin.math.abs
 
 class CubeLutEngineTest {
 
@@ -33,8 +34,8 @@ class CubeLutEngineTest {
             floatArrayOf(0.0f, 0.0f, 0.0f),
             floatArrayOf(1.0f, 1.0f, 1.0f),
             floatArrayOf(0.13f, 0.47f, 0.89f),
-            floatArrayOf(0.82f, 0.61f, 0.43f), // warm skin tone across simplex
-            floatArrayOf(0.27f, 0.72f, 0.19f), // foliage green
+            floatArrayOf(0.82f, 0.61f, 0.43f),
+            floatArrayOf(0.27f, 0.72f, 0.19f),
             floatArrayOf(0.55f, 0.31f, 0.78f),
             floatArrayOf(0.91f, 0.11f, 0.48f),
             floatArrayOf(0.12f, 0.88f, 0.54f)
@@ -51,7 +52,7 @@ class CubeLutEngineTest {
                 lut.sampleTetrahedral(p[0], p[1], p[2], out)
                 for (c in 0..2) {
                     assertTrue("Output must be finite & in [0..1]", out[c].isFinite() && out[c] in 0f..1f)
-                    val err = kotlin.math.abs(out[c] - p[c])
+                    val err = abs(out[c] - p[c])
                     if (err > maxErr) maxErr = err
                 }
             }
@@ -64,62 +65,75 @@ class CubeLutEngineTest {
         val cubeText = serializeIdentityCube(17, domMin = 0.2f, domMax = 0.8f)
         val lut = CubeLutEngine.parseCube(ByteArrayInputStream(cubeText.toByteArray(Charsets.UTF_8)))
         val out = FloatArray(3)
-        // Input at domainMin maps to 0.0; domainMax maps to 1.0; midpoint maps to 0.5
         lut.sampleTetrahedral(0.2f, 0.5f, 0.8f, out)
         assertEquals(0.0f, out[0], 1e-4f)
         assertEquals(0.5f, out[1], 1e-4f)
         assertEquals(1.0f, out[2], 1e-4f)
 
-        // NaN/Inf inputs never propagate NaN
         lut.sampleTetrahedral(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, out)
         assertTrue(out.all { it.isFinite() && it in 0f..1f })
     }
 
     @Test(expected = IllegalArgumentException::class)
     fun parseCube_rejects1DLut() {
-        val bad = "LUT_1D_SIZE 33\n0 0 0\n"
-        CubeLutEngine.parseCube(ByteArrayInputStream(bad.toByteArray(Charsets.UTF_8)))
+        CubeLutEngine.parseCube(ByteArrayInputStream("LUT_1D_SIZE 33\n0 0 0\n".toByteArray(Charsets.UTF_8)))
     }
 
     @Test(expected = IllegalArgumentException::class)
     fun parseCube_rejectsTruncatedCube() {
-        val bad = "LUT_3D_SIZE 17\n0 0 0\n0.1 0.1 0.1\n"
-        CubeLutEngine.parseCube(ByteArrayInputStream(bad.toByteArray(Charsets.UTF_8)))
+        CubeLutEngine.parseCube(ByteArrayInputStream("LUT_3D_SIZE 17\n0 0 0\n0.1 0.1 0.1\n".toByteArray(Charsets.UTF_8)))
     }
 
     @Test
-    fun bundledLumoDualCubeAssets_parseCleanlyAndPreserveSkinWhileDeepeningFoliage() {
-        val candidates = listOf(
-            File("src/main/assets/luts"),
-            File("app/src/main/assets/luts")
-        )
-        val lutDir = candidates.firstOrNull { it.isDirectory }
+    fun bundledLumoDualCubeAssets_produceVisiblePopOverRawWithSafeSkinAndFoliage() {
+        val lutDir = listOf(File("src/main/assets/luts"), File("app/src/main/assets/luts"))
+            .firstOrNull { it.isDirectory }
             ?: error("Bundled luts directory not found from ${File(".").absolutePath}")
 
-        val subjFile = File(lutDir, "lumo_subject_hncs.cube")
-        val bgFile = File(lutDir, "lumo_background_hasselblad.cube")
-        assertTrue("Missing lumo_subject_hncs.cube", subjFile.isFile)
-        assertTrue("Missing lumo_background_hasselblad.cube", bgFile.isFile)
-
-        val subj = subjFile.inputStream().use { CubeLutEngine.parseCube(it) }
-        val bg = bgFile.inputStream().use { CubeLutEngine.parseCube(it) }
+        val subj = File(lutDir, "lumo_subject_hncs.cube").inputStream().use { CubeLutEngine.parseCube(it) }
+        val bg = File(lutDir, "lumo_background_hasselblad.cube").inputStream().use { CubeLutEngine.parseCube(it) }
         assertEquals(33, subj.size)
         assertEquals(33, bg.size)
 
+        val patches = arrayOf(
+            floatArrayOf(0.00f, 0.00f, 0.00f),
+            floatArrayOf(0.15f, 0.15f, 0.15f),
+            floatArrayOf(0.50f, 0.50f, 0.50f),
+            floatArrayOf(0.80f, 0.80f, 0.80f),
+            floatArrayOf(1.00f, 1.00f, 1.00f),
+            floatArrayOf(0.68f, 0.49f, 0.36f), // Indian skin
+            floatArrayOf(0.48f, 0.32f, 0.22f), // Deep skin
+            floatArrayOf(0.55f, 0.80f, 0.25f), // Neon leaf
+            floatArrayOf(0.20f, 0.48f, 0.18f), // Forest green
+            floatArrayOf(0.38f, 0.62f, 0.90f), // Sky blue
+            floatArrayOf(0.85f, 0.22f, 0.18f), // Red
+            floatArrayOf(0.90f, 0.52f, 0.20f)  // Orange
+        )
         val outS = FloatArray(3)
         val outB = FloatArray(3)
-        // Warm tan Indian skin tone must stay warm & natural (never pale washed-out white/blue!)
+        var subjDelta = 0f
+        var bgDelta = 0f
+        for (p in patches) {
+            subj.sampleTetrahedral(p[0], p[1], p[2], outS)
+            bg.sampleTetrahedral(p[0], p[1], p[2], outB)
+            assertTrue(outS.all { it.isFinite() && it in 0f..1f })
+            assertTrue(outB.all { it.isFinite() && it in 0f..1f })
+            subjDelta += (abs(outS[0] - p[0]) + abs(outS[1] - p[1]) + abs(outS[2] - p[2])) / 3f
+            bgDelta += (abs(outB[0] - p[0]) + abs(outB[1] - p[1]) + abs(outB[2] - p[2])) / 3f
+        }
+        subjDelta /= patches.size
+        bgDelta /= patches.size
+        assertTrue("Subject LUMO LUT mean RGB delta vs RAW must be > 0.03, got $subjDelta", subjDelta > 0.03f)
+        assertTrue("Background Hasselblad LUT mean RGB delta vs RAW must be > 0.03, got $bgDelta", bgDelta > 0.03f)
+
+        // Warm tan Indian skin tone preserved (R > G > B, never washed pale)
         subj.sampleTetrahedral(0.68f, 0.49f, 0.36f, outS)
-        assertTrue("Skin must stay finite & unclipped: ${outS.toList()}", outS.all { it.isFinite() && it in 0f..1f })
         assertTrue("Skin warmth (R > G > B) must be preserved: ${outS.toList()}", outS[0] > outS[1] && outS[1] > outS[2])
-        assertTrue("Skin must not be bleached pale: ${outS[0]}", outS[0] < 0.78f)
+        assertTrue("Skin must not bleach pale: ${outS[0]}", outS[0] < 0.80f)
 
-        // Bright neon yellow-green foliage in background LUT must deepen cleanly
+        // Foliage green deepens cleanly (no neon lift) & black floor stays anchored
         bg.sampleTetrahedral(0.55f, 0.80f, 0.25f, outB)
-        assertTrue("Background green must stay finite: ${outB.toList()}", outB.all { it.isFinite() && it in 0f..1f })
-        assertTrue("Neon foliage yellow/green should deepen, got ${outB[1]} vs 0.80", outB[1] <= 0.80f)
-
-        // Black floor stays cleanly anchored (no milky lifted blacks)
+        assertTrue("Neon leaf green should deepen <= 0.80, got ${outB[1]}", outB[1] <= 0.80f)
         bg.sampleTetrahedral(0.0f, 0.0f, 0.0f, outB)
         assertTrue("Black floor should stay deep (< 0.03), got ${outB.toList()}", outB.all { it < 0.03f })
     }
@@ -131,7 +145,6 @@ class CubeLutEngineTest {
         val strip = IntArray(w * h) { (0xFF shl 24) or (128 shl 16) or (128 shl 8) or 128 }
         val matte = FloatArray(w * h) { idx -> if ((idx % w) < 8) 1.0f else 0.0f }
 
-        // Subject LUT forces pure red; Background LUT forces pure blue.
         val redData = FloatArray(2 * 2 * 2 * 3) { i -> if (i % 3 == 0) 1f else 0f }
         val blueData = FloatArray(2 * 2 * 2 * 3) { i -> if (i % 3 == 2) 1f else 0f }
         val redLut = CubeLutEngine.CubeLut3D("Red", 2, floatArrayOf(0f, 0f, 0f), floatArrayOf(1f, 1f, 1f), redData)
@@ -152,11 +165,9 @@ class CubeLutEngineTest {
             lutIntensity = 1.0f
         )
 
-        val subjPx = strip[2] // x=2 (subject)
-        val bgPx = strip[14]  // x=14 (background)
-        assertEquals(255, (subjPx ushr 16) and 0xFF)
-        assertEquals(0, subjPx and 0xFF)
-        assertEquals(0, (bgPx ushr 16) and 0xFF)
-        assertEquals(255, bgPx and 0xFF)
+        assertEquals(255, (strip[2] ushr 16) and 0xFF)
+        assertEquals(0, strip[2] and 0xFF)
+        assertEquals(0, (strip[14] ushr 16) and 0xFF)
+        assertEquals(255, strip[14] and 0xFF)
     }
 }

@@ -32,7 +32,7 @@ class DualPortraitDefaultsTest {
 
         assertEquals("VELA_RAW_PORTRAIT_20261231_101530_123", rawName)
         assertEquals("VELA_LUMO_PORTRAIT_20261231_101530_123", lumoName)
-        assertEquals(98, MediaStoreRepository.PORTRAIT_JPEG_QUALITY)
+        assertEquals(95, MediaStoreRepository.PORTRAIT_JPEG_QUALITY)
 
         val keyRaw = MediaStoreRepository.extractPairKeyStatic("$rawName.jpg")
         val keyLumo = MediaStoreRepository.extractPairKeyStatic("$lumoName.jpg")

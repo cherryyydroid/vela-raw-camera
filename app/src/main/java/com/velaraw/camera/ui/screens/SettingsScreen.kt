@@ -72,7 +72,7 @@ fun SettingsScreen(
     onUpdateClearChem: ((ClearChemConfig) -> ClearChemConfig) -> Unit,
     onResetClearChem: () -> Unit,
     modifier: Modifier = Modifier,
-    depthEngineStatus: String = "Apple Depth Pro 1536px q4f16 · Checking...",
+    depthEngineStatus: String = "Apple Depth Pro 2-S INT8 · Checking...",
     edgeSamStatus: String = "SAM 2.1 Hiera-Small · Checking...",
     gravityOrientationStatus: String = "TYPE_GRAVITY",
     onOpenDiagnosticLab: (() -> Unit)? = null,
@@ -99,10 +99,10 @@ fun SettingsScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .elasticOverscroll(clearChem.elasticOverscroll)
-                .verticalScroll(scrollState)
                 .statusBarsPadding()
                 .navigationBarsPadding()
+                .elasticOverscroll(clearChem.elasticOverscroll)
+                .verticalScroll(scrollState)
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
