@@ -18,7 +18,7 @@ import java.io.FileOutputStream
  */
 object PortraitCheckpointStore {
 
-    private const val DEPTH_MAGIC = 0x56445032 // "VDP2" v4 (Depth Pro 2-S INT8 + SAM 2.1)
+    private const val DEPTH_MAGIC = 0x56445033 // "VDP3" v5 (Parallel ML Kit + DA-V2 INT8 / DP2-S 288x384)
     private const val MATTE_MAGIC = 0x564D4154 // "VMAT"
     private const val WB_MAGIC = 0x56574238    // "VWB8" (48-zone 6x8 spatial WB grid)
 
@@ -101,6 +101,8 @@ object PortraitCheckpointStore {
                 out.writeFloat(result.depthPro2FocalPx)
                 out.writeFloat(result.sam2MaskCoveragePct)
                 out.writeUTF(result.fallbackErrorNote ?: "")
+                out.writeLong(result.parallelAiWallMs)
+                out.writeUTF(result.maskEngineName)
                 out.writeLong(result.depthProImageMs)
                 out.writeLong(result.depthProPatchMs)
                 out.writeLong(result.depthProDecoderMs)
@@ -175,6 +177,8 @@ object PortraitCheckpointStore {
             val focalPx = dIn.readFloat()
             val covPct = dIn.readFloat()
             val fbNote = dIn.readUTF().takeIf { it.isNotBlank() }
+            val parallelAiMs = dIn.readLong()
+            val maskEngName = dIn.readUTF()
             val dpImgMs = dIn.readLong()
             val dpPatchMs = dIn.readLong()
             val dpDecMs = dIn.readLong()
@@ -250,7 +254,9 @@ object PortraitCheckpointStore {
                 peakMemoryReport = peakMem,
                 depthPro2FocalPx = focalPx,
                 sam2MaskCoveragePct = covPct,
-                fallbackErrorNote = fbNote
+                fallbackErrorNote = fbNote,
+                parallelAiWallMs = parallelAiMs,
+                maskEngineName = maskEngName
             )
         }
     }.getOrNull()

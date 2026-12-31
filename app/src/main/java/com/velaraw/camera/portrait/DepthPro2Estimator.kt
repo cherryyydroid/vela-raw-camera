@@ -65,7 +65,7 @@ class DepthPro2Estimator(private val context: Context) {
         _status.value = if (check == null) {
             EngineStatus(
                 isActive = true,
-                detail = "Ready (64.9 MB INT8 single-pass, XNNPACK-4T)",
+                detail = "Ready (64.9 MB INT8, 288×384 metric, XNNPACK-4T)",
                 backendLabel = backendLabel
             )
         } else {
@@ -295,21 +295,21 @@ class DepthPro2Estimator(private val context: Context) {
 
         /**
          * Aspect-preserving dimensions that are strictly multiples of 32:
-         * `480×640` for 3:4 portrait, `640×480` for 4:3 landscape.
+         * `288×384` for 3:4 portrait, `384×288` for 4:3 landscape (~2.8× faster than 480×640).
          */
-        fun computeMultipleOf32Size(srcW: Int, srcH: Int, targetLong: Int = 640): Pair<Int, Int> {
+        fun computeMultipleOf32Size(srcW: Int, srcH: Int, targetLong: Int = 384): Pair<Int, Int> {
             val sw = srcW.coerceAtLeast(32)
             val sh = srcH.coerceAtLeast(32)
             val longSide = ((targetLong.coerceIn(256, 768) + 16) / 32) * 32
             return if (sh >= sw) {
                 val h = longSide
                 val rawW = (sw.toFloat() / sh.toFloat()) * h
-                val w = ((rawW.toInt() + 16) / 32 * 32).coerceIn(256, h)
+                val w = ((rawW.toInt() + 16) / 32 * 32).coerceIn(192, h)
                 w to h
             } else {
                 val w = longSide
                 val rawH = (sh.toFloat() / sw.toFloat()) * w
-                val h = ((rawH.toInt() + 16) / 32 * 32).coerceIn(256, w)
+                val h = ((rawH.toInt() + 16) / 32 * 32).coerceIn(192, w)
                 w to h
             }
         }

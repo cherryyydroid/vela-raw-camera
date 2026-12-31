@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -41,6 +42,7 @@ import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -61,10 +63,11 @@ import com.velaraw.camera.ui.theme.VelaIcons
 
 /**
  * Developer-only Portrait Diagnostic Lab styled strictly with Exhale Liquid Glass (zero Material):
- * - 9 computational layer views + EdgeSAM tap-point & negative background prompt overlay.
+ * - 9 computational layer views + tap-prompt overlay.
  * - A/B toggle against the legacy single-pass golden-angle disc renderer.
- * - 100% / 200% / 300% actual nearest-neighbor 1:1 crop inspector for GCam detail benchmarking.
- * - HDR+ burst counts, PSF/chroma/micro/EdgeSAM/LUMO timings, 48-zone WB grid, and verified dual output paths.
+ * - 100% / 200% / 300% actual nearest-neighbor 1:1 crop inspector.
+ * - Spectra ISP / Pro RAW Burst mode, lens tier, ML Kit full-subject coverage, Parallel AI wall ms,
+ *   fused MRT GPU Bokeh+LUT ms, TRUE end-to-end wall clock time, and thermal state.
  */
 @Composable
 fun DiagnosticLabScreen(
@@ -77,7 +80,13 @@ fun DiagnosticLabScreen(
     val typo = LocalVelaType.current
     val clearChem = LocalClearChem.current
     val snapshot by PortraitDiagnosticLab.latest.collectAsState()
+    val persisted by PortraitDiagnosticLab.persisted.collectAsState()
     val view = LocalView.current
+    val context = LocalContext.current
+
+    LaunchedEffect(Unit) {
+        PortraitDiagnosticLab.loadPersisted(context)
+    }
 
     SideEffect {
         val window = (view.context as? android.app.Activity)?.window
@@ -96,10 +105,10 @@ fun DiagnosticLabScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .elasticOverscroll(clearChem.elasticOverscroll)
-                .verticalScroll(rememberScrollState())
                 .statusBarsPadding()
                 .navigationBarsPadding()
+                .elasticOverscroll(clearChem.elasticOverscroll)
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
@@ -131,34 +140,60 @@ fun DiagnosticLabScreen(
                         style = typo.displayTitle.copy(color = colors.primaryText)
                     )
                     BasicText(
-                        text = "Depth Pro · SAM 2.1 · Dual .cube LUTs · 1:1",
+                        text = "Spectra ISP · ML Kit · DA-V2 INT8 · MRT LUTs",
                         style = typo.itemSubtitle.copy(color = colors.secondaryText)
                     )
                 }
             }
 
             if (snapshot == null) {
-                LiquidGlassSurface(
-                    shape = RoundedCornerShape(clearChem.sheetCornerRadiusDp.dp),
-                    darkChrome = colors.isDark,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                val p = persisted
+                if (p != null) {
+                    LiquidGlassSurface(
+                        shape = RoundedCornerShape(22.dp),
+                        darkChrome = colors.isDark,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        BasicText(
-                            text = "No Portrait Capture Yet",
-                            style = typo.itemTitle.copy(color = colors.primaryText)
-                        )
-                        BasicText(
-                            text = "Shoot one photo in 3x PORTRAIT mode to inspect Depth Pro 1536px / SAM 2.1 Small layers, peak RAM MB, active .cube LUTs, legacy A/B bokeh, and 100%–300% zoom crops.",
-                            style = typo.itemSubtitle.copy(
-                                color = colors.secondaryText,
-                                textAlign = TextAlign.Center
+                        Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            BasicText("LAST PERSISTED PORTRAIT (${p.stage})", style = typo.sectionHeader.copy(color = colors.sectionHeaderText))
+                            LabRow("Capture Mode", p.captureModeLabel)
+                            LabRow("Lens & Output", "${p.lensLabel} · ${p.outputResolutionLabel}")
+                            LabRow("Mask Engine", "${p.sam2EngineName} · cov ${String.format(java.util.Locale.US, "%.1f%%", p.sam2MaskCoveragePct)}")
+                            LabRow("Depth Engine", p.depthEngineName)
+                            LabRow("Parallel AI Wall", "${p.parallelAiWallMs} ms")
+                            LabRow("Fused GPU (${p.bokehBackend})", "${p.fusedGpuMs} ms")
+                            LabRow("Save Time", "${p.saveMs} ms")
+                            LabRow("Total Final Wall Time", String.format(java.util.Locale.US, "%.2f s", p.totalRenderMs / 1000f))
+                            LabRow("RAW vs LUMO ΔRGB", String.format(java.util.Locale.US, "%.4f mean", p.rawVsLumoMeanRgbDelta))
+                            LabRow("Thermal State", p.thermalStatusLabel)
+                            if (p.rawOutputInfo.isNotBlank()) LabRow("RAW Portrait", p.rawOutputInfo)
+                            if (p.lumoOutputInfo.isNotBlank()) LabRow("LUMO Portrait", p.lumoOutputInfo)
+                            if (p.errorsAndFallbacks.isNotBlank()) LabRow("Notes / Errors", p.errorsAndFallbacks)
+                        }
+                    }
+                } else {
+                    LiquidGlassSurface(
+                        shape = RoundedCornerShape(clearChem.sheetCornerRadiusDp.dp),
+                        darkChrome = colors.isDark,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            BasicText(
+                                text = "No Portrait Capture Yet",
+                                style = typo.itemTitle.copy(color = colors.primaryText)
                             )
-                        )
+                            BasicText(
+                                text = "Shoot one photo in Portrait mode to inspect Spectra ISP tiers, ML Kit full-subject coverage, DA-V2 INT8 depth, Parallel AI wall time, MRT GPU bokeh/LUTs, and 100%–300% zoom crops.",
+                                style = typo.itemSubtitle.copy(
+                                    color = colors.secondaryText,
+                                    textAlign = TextAlign.Center
+                                )
+                            )
+                        }
                     }
                 }
 
@@ -332,7 +367,7 @@ fun DiagnosticLabScreen(
                 }
             }
 
-            // Honest Resolution, SAM 2.1, Depth Pro, 48-Zone WB, Dual .cube LUT & Output Audit Card
+            // Honest Resolution, ML Kit Subject, Depth, Dual .cube LUT & Output Audit Card
             val t = snap.timings
             LiquidGlassSurface(
                 shape = RoundedCornerShape(22.dp),
@@ -340,14 +375,17 @@ fun DiagnosticLabScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    BasicText("DEPTH PRO 2-S, SAM 2.1 & DUAL LUT AUDIT", style = typo.sectionHeader.copy(color = colors.sectionHeaderText))
+                    BasicText("SPECTRA ISP, MASK, DEPTH & DUAL LUT AUDIT", style = typo.sectionHeader.copy(color = colors.sectionHeaderText))
+                    LabRow("Capture Mode", t.captureModeLabel)
+                    LabRow("Lens & Output", "${t.lensLabel} · ${snap.outputResolutionLabel}")
                     LabRow("Classification", snap.resolutionClass.badge)
                     LabRow("Source Stream", snap.sourceResolutionLabel)
-                    LabRow("Output Canvas", snap.outputResolutionLabel)
-                    LabRow(
-                        "HDR+ Burst & Boost",
-                        "${t.framesMerged.coerceAtLeast(snap.framesMerged)}+${t.hdrShortFramesMerged} merged / ${t.framesRejected} rej · boost ${t.postRawSensitivityBoost}"
-                    )
+                    if (t.framesMerged > 1 || t.hdrShortFramesMerged > 0) {
+                        LabRow(
+                            "HDR+ Burst & Boost",
+                            "${t.framesMerged.coerceAtLeast(snap.framesMerged)}+${t.hdrShortFramesMerged} merged / ${t.framesRejected} rej · boost ${t.postRawSensitivityBoost}"
+                        )
+                    }
                     if (snap.fallbackReason != null) {
                         LabRow("Fallbacks / Notes", snap.fallbackReason)
                     }
@@ -358,14 +396,14 @@ fun DiagnosticLabScreen(
                     if (t.depthPro2FocalPx > 0f) {
                         LabRow("Depth Pro 2-S Focal", String.format(java.util.Locale.US, "%.0f px", t.depthPro2FocalPx))
                     }
-                    LabRow("Segmentation Engine", "${snap.edgeSamTelemetry} · cov ${String.format(java.util.Locale.US, "%.1f%%", t.sam2MaskCoveragePct)}")
+                    LabRow("Mask Engine", "${t.maskEngineName.ifBlank { snap.edgeSamTelemetry }} · cov ${String.format(java.util.Locale.US, "%.1f%%", t.sam2MaskCoveragePct)}")
                     snap.positivePromptNorm?.let { (px, py) ->
-                        LabRow("Tap Prompt (+1)", String.format(java.util.Locale.US, "(%.3f, %.3f) · %d bg (-0)", px, py, snap.negativePromptsNorm.size))
+                        LabRow("Tap Point", String.format(java.util.Locale.US, "(%.3f, %.3f)", px, py))
                     }
                     if (snap.peakMemoryReport.isNotBlank()) {
                         LabRow("Peak RAM / Phase", snap.peakMemoryReport)
                     }
-                    LabRow("48-Zone WB Grid", snap.wbGridTelemetry)
+                    LabRow("WB Calibration", snap.wbGridTelemetry)
                     LabRow("Subject .cube LUT", snap.subjectLutName.ifBlank { t.subjectLutName }.ifBlank { "Built-in HNCS" })
                     LabRow("Background .cube LUT", snap.backgroundLutName.ifBlank { t.backgroundLutName }.ifBlank { "Built-in Hasselblad" })
                     LabRow("RAW vs LUMO ΔRGB", String.format(java.util.Locale.US, "%.4f mean", t.rawVsLumoMeanDelta))
@@ -381,25 +419,18 @@ fun DiagnosticLabScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    BasicText("STAGE TIMINGS (MEASURED ON DEVICE)", style = typo.sectionHeader.copy(color = colors.sectionHeaderText))
+                    BasicText("STAGE TIMINGS (TRUE END-TO-END)", style = typo.sectionHeader.copy(color = colors.sectionHeaderText))
                     LabRow("Camera2 Capture", "${t.captureMs} ms")
-                    LabRow("RAW DNG Save", "${t.rawSaveMs} ms")
-                    LabRow("Fast Preview Ready", "${t.previewReadyMs} ms")
-                    LabRow("HDR+ Bayer Merge/Demosaic", "${t.srMergeMs} ms")
-                    LabRow("PSF Deconvolution", "${t.psfDeconvMs} ms")
-                    LabRow("YCbCr Chroma Denoise", "${t.chromaDenoiseMs} ms")
-                    LabRow("Upscale + Micro-Contrast", "${t.microContrastMs} ms")
+                    if (t.srMergeMs > 0L) LabRow("HDR+ Bayer Merge/Demosaic", "${t.srMergeMs} ms")
+                    if (t.psfDeconvMs > 0L) LabRow("PSF Deconvolution", "${t.psfDeconvMs} ms")
+                    if (t.chromaDenoiseMs > 0L) LabRow("YCbCr Chroma Denoise", "${t.chromaDenoiseMs} ms")
                     LabRow("Depth Inference (${t.depthBackendLabel})", "${t.depthInferenceMs} ms")
-                    if (t.sam2EncoderMs > 0L || t.sam2DecoderMs > 0L) {
-                        LabRow("SAM 2.1 encoder.onnx", "${t.sam2EncoderMs} ms")
-                        LabRow("SAM 2.1 decoder.onnx", "${t.sam2DecoderMs} ms")
-                    } else {
-                        LabRow("ML Kit Fallback Seg", "${t.segmentationMs} ms")
-                    }
+                    LabRow("ML Kit Subject Seg", "${t.segmentationMs} ms")
+                    LabRow("Parallel AI Wall (Overlapped)", "${t.parallelAiWallMs} ms")
                     LabRow("RGB Guided Filter", "${t.guidedFilterMs} ms")
                     LabRow("CoC Computation", "${t.cocMs} ms")
-                    LabRow("Bokeh (${t.bokehBackendLabel})", "${t.bokehRenderMs} ms")
-                    LabRow("Dual LUT (${t.lutBackendLabel})", "${t.lumoGradeMs} ms")
+                    LabRow("Fused GPU (${t.bokehBackendLabel})", "${t.fusedGpuMs.coerceAtLeast(t.bokehRenderMs)} ms")
+                    LabRow("Half-Res Bokeh / MRT+LUT", "${t.bokehRenderMs} ms / ${t.lumoGradeMs} ms")
                     LabRow("Concurrent JPEG Save", "${t.encodeAndSaveMs} ms")
                     LabRow("Total Final Wall Time", String.format(java.util.Locale.US, "%.2f s", t.totalFinalMs / 1000f))
                     LabRow("Thermal State", t.thermalStatusLabel)

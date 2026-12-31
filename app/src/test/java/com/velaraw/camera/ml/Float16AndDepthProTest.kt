@@ -33,14 +33,14 @@ class Float16AndDepthProTest {
     @Test
     fun depthPro2MultipleOf32Dimensions_preservesAspectForPortraitAndLandscape() {
         val (pw, ph) = DepthPro2Estimator.computeMultipleOf32Size(srcW = 900, srcH = 1200)
-        assertEquals(480, pw)
-        assertEquals(640, ph)
+        assertEquals(288, pw)
+        assertEquals(384, ph)
         assertEquals(0, pw % 32)
         assertEquals(0, ph % 32)
 
         val (lw, lh) = DepthPro2Estimator.computeMultipleOf32Size(srcW = 1200, srcH = 900)
-        assertEquals(640, lw)
-        assertEquals(480, lh)
+        assertEquals(384, lw)
+        assertEquals(288, lh)
         assertEquals(0, lw % 32)
         assertEquals(0, lh % 32)
     }

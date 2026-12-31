@@ -37,9 +37,10 @@ class SettingsRepository(context: Context) {
             outputResolution = prefs.getString(KEY_OUTPUT_RESOLUTION, OutputResolution.SUPER_RES_24MP.name)
                 ?.let { runCatching { OutputResolution.valueOf(it) }.getOrNull() }
                 ?: OutputResolution.SUPER_RES_24MP,
-            depthQualityMode = prefs.getString(KEY_DEPTH_QUALITY, DepthQualityMode.DEPTH_PRO_ULTRA.name)
+            depthQualityMode = prefs.getString(KEY_DEPTH_QUALITY, DepthQualityMode.FAST_DEPTH_DAV2.name)
                 ?.let { runCatching { DepthQualityMode.valueOf(it) }.getOrNull() }
-                ?: DepthQualityMode.DEPTH_PRO_ULTRA,
+                ?: DepthQualityMode.FAST_DEPTH_DAV2,
+            proRawBurstMode = prefs.getBoolean(KEY_PRO_RAW_BURST, false),
             dualSaveRawAndNeutral = prefs.getBoolean(KEY_DUAL_SAVE, true),
             multiFrameDetailMerge = prefs.getBoolean(KEY_MULTI_FRAME, true),
             shutterFloor = prefs.getString(KEY_SHUTTER_FLOOR, ShutterFloor.FLOOR_1_20.name)
@@ -87,6 +88,7 @@ class SettingsRepository(context: Context) {
             putBoolean(KEY_PRIORITIZE_64MP, s.prioritize64Mp)
             putString(KEY_OUTPUT_RESOLUTION, s.outputResolution.name)
             putString(KEY_DEPTH_QUALITY, s.depthQualityMode.name)
+            putBoolean(KEY_PRO_RAW_BURST, s.proRawBurstMode)
             putBoolean(KEY_DUAL_SAVE, s.dualSaveRawAndNeutral)
             putBoolean(KEY_MULTI_FRAME, s.multiFrameDetailMerge)
             putString(KEY_SHUTTER_FLOOR, s.shutterFloor.name)
@@ -122,7 +124,8 @@ class SettingsRepository(context: Context) {
     companion object {
         private const val KEY_PRIORITIZE_64MP = "prioritize_64mp"
         private const val KEY_OUTPUT_RESOLUTION = "output_resolution"
-        private const val KEY_DEPTH_QUALITY = "depth_quality_mode"
+        private const val KEY_DEPTH_QUALITY = "depth_quality_mode_v2"
+        private const val KEY_PRO_RAW_BURST = "pro_raw_burst_mode"
         private const val KEY_DUAL_SAVE = "dual_save"
         private const val KEY_MULTI_FRAME = "multi_frame"
         private const val KEY_SHUTTER_FLOOR = "shutter_floor"

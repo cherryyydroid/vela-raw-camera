@@ -194,5 +194,31 @@ object RawCaptureProcessor {
         return Bitmap.createBitmap(bitmap, left, top, cropW, cropH)
     }
 
+    /**
+     * Native flagship portrait output tiers matching Qualcomm Spectra ISP crop quality:
+     * - `1x` (26mm): 16 MP (`3468×4624` portrait / `4624×3468` landscape)
+     * - `2x` (50mm): 12 MP (`3000×4000` portrait / `4000×3000` landscape)
+     * - `3x` (78mm):  8 MP (`2448×3264` portrait / `3264×2448` landscape)
+     */
+    fun portraitTierOutputSize(preset: FocalPreset, isPortraitOrientation: Boolean): Pair<Int, Int> {
+        val (shortEdge, longEdge) = when (preset) {
+            FocalPreset.WIDE_1X -> 3468 to 4624
+            FocalPreset.STANDARD_2X -> 3000 to 4000
+            FocalPreset.PORTRAIT_3X -> 2448 to 3264
+        }
+        return if (isPortraitOrientation) shortEdge to longEdge else longEdge to shortEdge
+    }
+
+    fun scaleToPortraitTier(bitmap: Bitmap, preset: FocalPreset): Bitmap {
+        val isPortrait = bitmap.height >= bitmap.width
+        val (targetW, targetH) = portraitTierOutputSize(preset, isPortrait)
+        if (bitmap.width == targetW && bitmap.height == targetH) return bitmap
+        val scaled = Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
+        if (scaled !== bitmap && !bitmap.isRecycled) {
+            bitmap.recycle()
+        }
+        return scaled
+    }
+
     fun toExifOrientation(degrees: Int): Int = CameraOrientation.toExifOrientation(degrees)
 }

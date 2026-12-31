@@ -13,5 +13,5 @@
 .kotlin
 !gradle/wrapper/gradle-wrapper.jar
 # Large >10MB ONNX models fetched & cached by GitHub Actions
+app/src/main/assets/models/depth_anything_v2_small_int8.onnx
 app/src/main/assets/models/depthpro2_s_int8.onnx
-app/src/main/assets/models/sam2.1_small/*.onnx

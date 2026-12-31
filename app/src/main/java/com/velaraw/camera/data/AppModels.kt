@@ -38,7 +38,7 @@ enum class FlashMode(val label: String) {
 
 enum class FocalPreset(val label: String, val multiplier: Float, val equivMm: Int) {
     WIDE_1X("1x", 1.0f, 26),
-    STANDARD_2X("2x", 2.0f, 52),
+    STANDARD_2X("2x", 2.0f, 50),
     PORTRAIT_3X("3x", 3.0f, 78)
 }
 
@@ -66,7 +66,8 @@ enum class AppThemeMode(val label: String) {
 }
 
 /**
- * Selectable full-sensor output resolution backed by 16MP RAW_SENSOR Sabre-style Bayer MFSR.
+ * Selectable full-sensor output resolution backed by 16MP RAW_SENSOR Sabre-style Bayer MFSR
+ * (used when Pro RAW Burst mode is enabled).
  */
 enum class OutputResolution(
     val label: String,
@@ -81,11 +82,13 @@ enum class OutputResolution(
 }
 
 /**
- * Selectable neural depth engine: Apple Depth Pro 2-S INT8 (single-pass metric) or Fast DA-V2 fallback.
+ * Selectable neural depth engine:
+ * - FAST_DEPTH_DAV2 (Default): Instant Flagship Depth Anything V2 Small INT8 (252×336, ~0.6–0.9s warm)
+ * - DEPTH_PRO_ULTRA (Optional): Apple Depth Pro 2-S Dynamic INT8 metric depth (288×384, ~4–5s)
  */
 enum class DepthQualityMode(val label: String, val shortLabel: String) {
-    DEPTH_PRO_ULTRA("Apple Depth Pro 2-S INT8", "Depth Pro 2-S"),
-    FAST_DEPTH_DAV2("Fast Depth (DA-V2)", "Fast DA-V2")
+    FAST_DEPTH_DAV2("Instant Flagship (DA-V2 INT8)", "DA-V2 2-3s"),
+    DEPTH_PRO_ULTRA("Apple Metric Depth 288×384 (~4-5s)", "Depth Pro 2-S")
 }
 
 /**
@@ -109,7 +112,8 @@ data class ClearChemConfig(
 data class VelaSettings(
     val prioritize64Mp: Boolean = true,
     val outputResolution: OutputResolution = OutputResolution.SUPER_RES_24MP,
-    val depthQualityMode: DepthQualityMode = DepthQualityMode.DEPTH_PRO_ULTRA,
+    val depthQualityMode: DepthQualityMode = DepthQualityMode.FAST_DEPTH_DAV2,
+    val proRawBurstMode: Boolean = false,
     val dualSaveRawAndNeutral: Boolean = true,
     val multiFrameDetailMerge: Boolean = true,
     val shutterFloor: ShutterFloor = ShutterFloor.FLOOR_1_20,
@@ -193,6 +197,7 @@ data class LiveTelemetry(
  */
 enum class ResolutionClass(val badge: String) {
     NATIVE_64MP("Native 64MP"),
+    SPECTRA_ISP_NATIVE("Spectra ISP Native"),
     NATIVE_16MP_BINNED("Native 16MP RAW"),
     RECONSTRUCTED_SR("Bayer MFSR"),
     UPSCALED_FROM_16MP("Single-Frame 16MP")
@@ -251,7 +256,12 @@ data class RenderStageTimings(
     val lutBackendLabel: String = "CPU",
     val rawVsLumoMeanDelta: Float = 0f,
     val postRawSensitivityBoost: Int = 100,
-    val sam2MaskCoveragePct: Float = 0f
+    val sam2MaskCoveragePct: Float = 0f,
+    val captureModeLabel: String = "Spectra ISP 16MP",
+    val lensLabel: String = "2x (50mm)",
+    val maskEngineName: String = "ML Kit Subject Seg",
+    val parallelAiWallMs: Long = 0L,
+    val fusedGpuMs: Long = 0L
 )
 
 /**

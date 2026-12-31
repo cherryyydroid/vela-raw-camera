@@ -6,12 +6,14 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import com.velaraw.camera.camera.BayerSuperResEngine
 import com.velaraw.camera.camera.CameraOrientation
+import com.velaraw.camera.camera.RawCaptureProcessor
 import com.velaraw.camera.color.CubeLutEngine
 import com.velaraw.camera.color.LumoColorEngine
 import com.velaraw.camera.data.CaptureJobState
@@ -31,7 +33,9 @@ import com.velaraw.camera.portrait.OcclusionAwareBokehRenderer
 import com.velaraw.camera.portrait.PortraitDepthEngine
 import com.velaraw.camera.portrait.PortraitSuperResEngine
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -49,12 +53,10 @@ import java.util.Locale
 import java.util.UUID
 
 /**
- * Application-scoped persistent capture & portrait job coordinator backed by Android 14
- * foreground WorkManager ([PortraitProcessingWorker]) and disk checkpoints ([PortraitCheckpointStore]).
- *
- * State machine:
- *   CAPTURED -> RAW_SAVED -> PROCESSING -> PREVIEW_READY -> FINAL_SAVING -> COMPLETED
- *                                    \--> FAILED -> RETRYING
+ * Application-scoped persistent capture & portrait job coordinator.
+ * - Default fast path (**Spectra Hardware ISP Portrait**): executes immediately on [fastScope]
+ *   with zero WorkManager scheduling overhead for **2–3s** wall-clock delivery to Gallery.
+ * - **Pro RAW Burst (Slow)** path: backed by Android 14 foreground WorkManager + disk checkpoints.
  */
 class PortraitJobManager(
     private val context: Context,
@@ -67,9 +69,11 @@ class PortraitJobManager(
         val state: CaptureJobState,
         val createdMs: Long,
         val isPortrait: Boolean = true,
-        val useRawMfsr: Boolean = true,
+        val useRawMfsr: Boolean = false,
+        val useSpectraIsp: Boolean = false,
+        val shutterElapsedMs: Long = 0L,
         val outputResolution: OutputResolution = OutputResolution.SUPER_RES_24MP,
-        val depthQualityMode: DepthQualityMode = DepthQualityMode.DEPTH_PRO_ULTRA,
+        val depthQualityMode: DepthQualityMode = DepthQualityMode.FAST_DEPTH_DAV2,
         val formatMode: FormatMode = FormatMode.RAW_PLUS_LUMO,
         val saveFlatDng: Boolean = false,
         val isBacklitScene: Boolean = false,
@@ -91,7 +95,7 @@ class PortraitJobManager(
         val iso: Int = 100,
         val exposureTimeNs: Long = 16_666_667L,
         val aperture: Float = 2.4f,
-        val focalPreset: FocalPreset = FocalPreset.PORTRAIT_3X,
+        val focalPreset: FocalPreset = FocalPreset.STANDARD_2X,
         val alreadyAppliedZoom: Float = 1.0f,
         val captureRotationDegrees: Int = 90,
         val deviceOrientationDegrees: Int = 0,
@@ -158,8 +162,12 @@ class PortraitJobManager(
     }
 
     private val workManager by lazy { WorkManager.getInstance(context) }
+    private val fastScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val renderGate = Semaphore(permits = 1)
     private val jobsLock = Any()
+    private val lutCacheLock = Any()
+    private var cachedBuiltInSubjLut: CubeLutEngine.CubeLut3D? = null
+    private var cachedBuiltInBgLut: CubeLutEngine.CubeLut3D? = null
 
     private val ledgerFile = File(context.noBackupFilesDir, "vela_jobs.json")
     private val spoolRootDir = File(context.noBackupFilesDir, "pending_jobs")
@@ -262,7 +270,8 @@ class PortraitJobManager(
         saveDepthMap: Boolean,
         companionFormat: CompanionFormat,
         captureWallMs: Long,
-        rawSaveMs: Long
+        rawSaveMs: Long,
+        shutterElapsedMs: Long = 0L
     ): PortraitJobRecord = withContext(Dispatchers.IO) {
         writeRawMetadataJson(File(spoolDir, "raw_meta.json"), rawMetadata)
 
@@ -273,6 +282,8 @@ class PortraitJobManager(
             createdMs = System.currentTimeMillis(),
             isPortrait = isPortrait,
             useRawMfsr = true,
+            useSpectraIsp = false,
+            shutterElapsedMs = shutterElapsedMs,
             outputResolution = outputResolution,
             depthQualityMode = depthQualityMode,
             formatMode = formatMode,
@@ -312,6 +323,90 @@ class PortraitJobManager(
             )
         )
         registerAndDispatch(record)
+    }
+
+    /**
+     * Fast default Portrait path (2–3s total wall time):
+     * Spools the single Spectra Hardware ISP JPEG to disk for crash safety, then runs immediately
+     * on [fastScope] with zero WorkManager scheduling jitter.
+     */
+    suspend fun enqueueSpectraPortraitJob(
+        baseName: String,
+        jpegBytes: ByteArray,
+        depthQualityMode: DepthQualityMode,
+        formatMode: FormatMode,
+        saveFlatDng: Boolean,
+        subjectLutPath: String?,
+        subjectLutName: String,
+        backgroundLutPath: String?,
+        backgroundLutName: String,
+        lutIntensity: Float,
+        iso: Int,
+        exposureTimeNs: Long,
+        aperture: Float,
+        focalPreset: FocalPreset,
+        alreadyAppliedZoom: Float,
+        captureRotationDegrees: Int,
+        deviceOrientationDegrees: Int,
+        surfaceRotation: Int,
+        orientationSourceLabel: String,
+        orientationFlatFallback: Boolean,
+        tapFocusNorm: Pair<Float, Float>?,
+        edgeRefinementStrength: Float,
+        saveDepthMap: Boolean,
+        companionFormat: CompanionFormat,
+        captureWallMs: Long,
+        shutterElapsedMs: Long,
+        jpegSourceSizeLabel: String
+    ): PortraitJobRecord = withContext(Dispatchers.IO) {
+        val (jobId, spoolDir) = allocateSpoolDir()
+        File(spoolDir, "frame_0.jpg").writeBytes(jpegBytes)
+        val record = PortraitJobRecord(
+            jobId = jobId,
+            baseName = baseName,
+            state = CaptureJobState.CAPTURED,
+            createdMs = System.currentTimeMillis(),
+            isPortrait = true,
+            useRawMfsr = false,
+            useSpectraIsp = true,
+            shutterElapsedMs = shutterElapsedMs,
+            depthQualityMode = depthQualityMode,
+            formatMode = formatMode,
+            saveFlatDng = saveFlatDng,
+            subjectLutPath = subjectLutPath,
+            subjectLutName = subjectLutName,
+            backgroundLutPath = backgroundLutPath,
+            backgroundLutName = backgroundLutName,
+            lutIntensity = lutIntensity.coerceIn(0f, 1f),
+            iso = iso,
+            exposureTimeNs = exposureTimeNs,
+            aperture = aperture,
+            focalPreset = focalPreset,
+            alreadyAppliedZoom = alreadyAppliedZoom,
+            captureRotationDegrees = captureRotationDegrees,
+            deviceOrientationDegrees = deviceOrientationDegrees,
+            surfaceRotation = surfaceRotation,
+            orientationSourceLabel = orientationSourceLabel,
+            orientationFlatFallback = orientationFlatFallback,
+            tapFocusNormX = tapFocusNorm?.first,
+            tapFocusNormY = tapFocusNorm?.second,
+            edgeRefinementStrength = edgeRefinementStrength,
+            saveDepthMap = saveDepthMap,
+            companionFormat = companionFormat,
+            captureWallMs = captureWallMs,
+            sourceResolutionLabel = jpegSourceSizeLabel
+        )
+        synchronized(jobsLock) {
+            val next = (listOf(record) + _jobs.value).take(24)
+            _jobs.value = next
+            writeLedgerToDisk(next)
+        }
+        fastScope.launch {
+            renderGate.withPermit {
+                runCatching { executeSpectraPortraitJob(record) }
+            }
+        }
+        record
     }
 
     /**
@@ -455,11 +550,414 @@ class PortraitJobManager(
             val rec = _jobs.value.firstOrNull { it.jobId == jobId }
                 ?: readLedgerFromDisk().firstOrNull { it.jobId == jobId }
                 ?: return@withPermit
-            if (rec.useRawMfsr) {
-                executeRawMfsrJob(rec, onProgress)
-            } else {
-                executeLegacyJpegFallbackJob(rec, onProgress)
+            when {
+                rec.useSpectraIsp -> executeSpectraPortraitJob(rec)
+                rec.useRawMfsr -> executeRawMfsrJob(rec, onProgress)
+                else -> executeLegacyJpegFallbackJob(rec, onProgress)
             }
+        }
+    }
+
+    /**
+     * **2–3 Second Flagship Spectra ISP Portrait Pipeline**:
+     * 1. Single upright JPEG decode + native tier scaling (`1x->16MP`, `2x->12MP`, `3x->8MP`).
+     * 2. Parallel AI (`ML Kit full/multi subject` || `DA-V2 Small INT8` / optional `Depth Pro 2-S 288×384`).
+     * 3. Fused half-res 36-tap Vogel optical bokeh + full-res **MRT Dual `.cube` 3D LUT** GLES 3.0 pass.
+     * 4. Concurrent `async(Dispatchers.IO)` 95% sRGB JPEG MediaStore saves + TRUE end-to-end wall clock.
+     */
+    private suspend fun executeSpectraPortraitJob(rec: PortraitJobRecord) {
+        val jobId = rec.jobId
+        val spoolDir = File(spoolRootDir, jobId)
+        val diagErrors = ArrayList<String>()
+        val thermalLabel = getCurrentThermalLabel()
+        val captureModeLabel = rec.sourceResolutionLabel?.takeIf { it.isNotBlank() } ?: "Spectra ISP 16MP"
+        val lensLabel = "${rec.focalPreset.label} (${rec.focalPreset.equivMm}mm)"
+
+        try {
+            updateRecord(jobId) {
+                it.copy(state = CaptureJobState.PROCESSING, attemptCount = it.attemptCount + 1, failureReason = null)
+            }
+            PortraitDiagnosticLab.persistCheckpoint(
+                context,
+                PortraitDiagnosticLab.PersistedTelemetry(
+                    jobId = jobId,
+                    displayName = rec.baseName,
+                    stage = "CAPTURE_START",
+                    timestampMs = System.currentTimeMillis(),
+                    captureModeLabel = captureModeLabel,
+                    lensLabel = lensLabel,
+                    sourceResolutionLabel = captureModeLabel,
+                    subjectLutName = rec.subjectLutName,
+                    backgroundLutName = rec.backgroundLutName,
+                    appliedAperture = rec.aperture,
+                    thermalStatusLabel = thermalLabel
+                )
+            )
+
+            // 1. Single fast decode + crop safety + exact tier scaling (1x=16MP, 2x=12MP, 3x=8MP)
+            val jpegFile = File(spoolDir, "frame_0.jpg")
+            if (!jpegFile.exists()) throw IllegalStateException("Spectra ISP JPEG spool missing")
+            val jpegBytes = withContext(Dispatchers.IO) { jpegFile.readBytes() }
+            val decodedUpright = RawCaptureProcessor.decodeJpegUpright(jpegBytes, rec.captureRotationDegrees)
+                ?: throw IllegalStateException("Failed to decode Spectra ISP JPEG")
+            val cropped = RawCaptureProcessor.centerCropForFocal(decodedUpright, rec.focalPreset, rec.alreadyAppliedZoom)
+            if (cropped !== decodedUpright && !decodedUpright.isRecycled) decodedUpright.recycle()
+            val crispPortrait = RawCaptureProcessor.scaleToPortraitTier(cropped, rec.focalPreset)
+            val fw = crispPortrait.width
+            val fh = crispPortrait.height
+
+            var rawOutBmp: Bitmap? = null
+            var lumoOutBmp: Bitmap? = null
+            try {
+                // 2. Parallel AI Engine (Branch A ML Kit full/multi || Branch B warm DA-V2 INT8 / Depth Pro 2-S 288x384)
+                val tapFocus = if (rec.tapFocusNormX != null && rec.tapFocusNormY != null) {
+                    rec.tapFocusNormX to rec.tapFocusNormY
+                } else null
+
+                val depthResult = try {
+                    depthEngine.computeDepthMap(
+                        source = crispPortrait,
+                        edgeRefinementStrength = rec.edgeRefinementStrength,
+                        maxWorkEdge = 1024,
+                        fStop = rec.aperture,
+                        tapFocusNorm = tapFocus,
+                        rotationDegrees = 0, // Already upright via CameraOrientation
+                        depthInputLongEdge = 336,
+                        depthQualityMode = rec.depthQualityMode
+                    )
+                } catch (t: Throwable) {
+                    val note = "ParallelAI ${t.javaClass.simpleName}: ${t.message?.take(64) ?: "err"}"
+                    diagErrors.add(note)
+                    PortraitDepthEngine.DepthResult(
+                        depthMap = FloatArray(64 * 64) { 0.85f },
+                        width = 64,
+                        height = 64,
+                        usedMlKit = false,
+                        cocMap = FloatArray(64 * 64),
+                        focalDepth = 0.85f,
+                        engineTelemetry = "Emergency Fallback ($note)",
+                        fallbackErrorNote = note,
+                        maskEngineName = "Fallback"
+                    )
+                }
+                depthResult.fallbackErrorNote?.let { diagErrors.add(it) }
+
+                var savedDepthUri: Uri? = null
+                if (rec.saveDepthMap) {
+                    savedDepthUri = runCatching {
+                        val depthBmp = depthResult.toGrayscaleBitmap()
+                        try {
+                            mediaRepo.saveDepthMapPng(rec.baseName, depthBmp)
+                        } finally {
+                            depthBmp.recycle()
+                        }
+                    }.getOrNull()
+                }
+
+                // 3. Single-pass Half-Res Vogel Optical Bokeh + Full-Res MRT Dual .cube 3D LUT pass
+                val wantLumo = rec.formatMode != FormatMode.RAW_NEUTRAL
+                val wantRaw = rec.formatMode != FormatMode.LUMO_ONLY
+                val tGpu0 = System.nanoTime()
+                val (subjLut, resolvedSubjLabel) = if (wantLumo) {
+                    loadCubeLutWithFallback(rec.subjectLutPath, CubeLutEngine.DEFAULT_SUBJECT_ASSET, rec.subjectLutName)
+                } else null to rec.subjectLutName
+                val (bgLut, resolvedBgLabel) = if (wantLumo) {
+                    loadCubeLutWithFallback(rec.backgroundLutPath, CubeLutEngine.DEFAULT_BACKGROUND_ASSET, rec.backgroundLutName)
+                } else null to rec.backgroundLutName
+
+                val neutralWb = LumoColorEngine.neutralWbGrid()
+                val invDepthField = depthResult.refinedDepth ?: depthResult.depthMap
+                val matteField = depthResult.subjectMatte ?: FloatArray(depthResult.width * depthResult.height)
+
+                var gpuBackend = "CPU-Parallel"
+                var halfBokehMs = 0L
+                var compLutMs = 0L
+
+                val mrtRes = try {
+                    GlesPortraitProcessor.renderFusedPortraitMrtGles30(
+                        sharpSource = crispPortrait,
+                        invDepth = invDepthField,
+                        subjectMatte = matteField,
+                        dmW = depthResult.width,
+                        dmH = depthResult.height,
+                        focalDepth = depthResult.focalDepth,
+                        fStop = rec.aperture,
+                        wbGrid = neutralWb,
+                        applyWbCorrection = false,
+                        subjectLut = subjLut,
+                        backgroundLut = bgLut,
+                        lutIntensity = rec.lutIntensity,
+                        wantLumo = wantLumo
+                    )
+                } catch (t: Throwable) {
+                    diagErrors.add("GLES-MRT ${t.javaClass.simpleName}")
+                    null
+                }
+
+                if (mrtRes != null) {
+                    rawOutBmp = mrtRes.rawBitmap
+                    lumoOutBmp = mrtRes.lumoBitmap
+                    gpuBackend = mrtRes.backendLabel
+                    halfBokehMs = mrtRes.bokehHalfMs
+                    compLutMs = mrtRes.compositeLutMs
+                } else {
+                    // Seamless CPU fallback (guaranteed non-dropping save!)
+                    val (cpuRaw, cpuBackend) = try {
+                        OcclusionAwareBokehRenderer.renderPortraitFullQualityWithBackend(
+                            sharpSource = crispPortrait,
+                            depth = depthResult,
+                            fStop = rec.aperture,
+                            focalDepth = depthResult.focalDepth,
+                            maxBokehEdge = 1280
+                        )
+                    } catch (t: Throwable) {
+                        diagErrors.add("BokehFallback ${t.javaClass.simpleName}")
+                        crispPortrait.copy(Bitmap.Config.ARGB_8888, true) to "Fallback-Sharp"
+                    }
+                    rawOutBmp = cpuRaw
+                    gpuBackend = cpuBackend
+                    if (wantLumo && subjLut != null && bgLut != null) {
+                        val copyForLumo = cpuRaw.copy(Bitmap.Config.ARGB_8888, true)
+                        try {
+                            applyDualCubeLutsParallelInPlace(
+                                target = copyForLumo,
+                                wbGrid = neutralWb,
+                                subjectMatte = depthResult.subjectMatte,
+                                matteW = depthResult.width,
+                                matteH = depthResult.height,
+                                subjectLut = subjLut,
+                                backgroundLut = bgLut,
+                                lutIntensity = rec.lutIntensity
+                            )
+                        } catch (t: Throwable) {
+                            diagErrors.add("LUT-CPU ${t.javaClass.simpleName}")
+                        }
+                        lumoOutBmp = copyForLumo
+                    }
+                }
+                val fusedGpuMs = ((System.nanoTime() - tGpu0) / 1_000_000L).coerceAtLeast(1L)
+                val finalRawBmp = rawOutBmp ?: crispPortrait
+                val rawVsLumoDelta = if (lumoOutBmp != null) measureMeanRgbDelta(finalRawBmp, lumoOutBmp!!) else 0f
+
+                // 4. Concurrent async(Dispatchers.IO) 95% sRGB JPEG MediaStore exports!
+                val rawBaseName = MediaStoreRepository.rawPortraitBaseName(rec.baseName)
+                val lumoBaseName = MediaStoreRepository.lumoPortraitBaseName(rec.baseName)
+                val tEnc0 = System.nanoTime()
+                var rawPortraitUri: Uri? = null
+                var lumoPortraitUri: Uri? = null
+                var rawOutputInfo: String? = null
+                var lumoOutputInfo: String? = null
+
+                coroutineScope {
+                    val rawJob = if (wantRaw) {
+                        async(Dispatchers.IO) {
+                            mediaRepo.saveNeutralBitmapWithResult(
+                                baseName = rawBaseName,
+                                bitmap = finalRawBmp,
+                                format = rec.companionFormat,
+                                iso = rec.iso,
+                                exposureTimeNs = rec.exposureTimeNs,
+                                aperture = rec.aperture,
+                                focalEquivMm = rec.focalPreset.equivMm,
+                                orientationDegrees = 0,
+                                jpegQuality = MediaStoreRepository.PORTRAIT_JPEG_QUALITY
+                            )
+                        }
+                    } else null
+
+                    val lumoTarget = lumoOutBmp
+                    val lumoJob = if (wantLumo && lumoTarget != null) {
+                        async(Dispatchers.IO) {
+                            mediaRepo.saveNeutralBitmapWithResult(
+                                baseName = lumoBaseName,
+                                bitmap = lumoTarget,
+                                format = rec.companionFormat,
+                                iso = rec.iso,
+                                exposureTimeNs = rec.exposureTimeNs,
+                                aperture = rec.aperture,
+                                focalEquivMm = rec.focalPreset.equivMm,
+                                orientationDegrees = 0,
+                                jpegQuality = MediaStoreRepository.PORTRAIT_JPEG_QUALITY
+                            )
+                        }
+                    } else null
+
+                    rawJob?.await()?.let { s ->
+                        rawPortraitUri = s.uri ?: throw IllegalStateException(s.error ?: "RAW Portrait save failed")
+                        rawOutputInfo = "DCIM/VelaRaw/$rawBaseName.${rec.companionFormat.extension} (${fw}×${fh}, ${s.fileSizeBytes / 1024L} KB)"
+                    }
+                    lumoJob?.await()?.let { s ->
+                        lumoPortraitUri = s.uri ?: throw IllegalStateException(s.error ?: "LUMO Portrait save failed")
+                        lumoOutputInfo = "DCIM/VelaRaw/$lumoBaseName.${rec.companionFormat.extension} (${fw}×${fh}, ${s.fileSizeBytes / 1024L} KB)"
+                    }
+                }
+                val encMs = ((System.nanoTime() - tEnc0) / 1_000_000L).coerceAtLeast(1L)
+
+                val primaryUri = lumoPortraitUri ?: rawPortraitUri
+                    ?: throw IllegalStateException("No final portrait output written")
+
+                // TRUE end-to-end wall clock from shutter press -> final MediaStore IS_PENDING = 0 commit!
+                val commitElapsed = SystemClock.elapsedRealtime()
+                val sequentialMinMs = rec.captureWallMs + depthResult.parallelAiWallMs + fusedGpuMs + encMs
+                val totalFinalMs = PortraitDiagnosticLab.computeTrueTotalWallMs(
+                    shutterElapsedMs = rec.shutterElapsedMs,
+                    commitElapsedMs = commitElapsed,
+                    minPhaseSumMs = sequentialMinMs
+                )
+
+                val timings = RenderStageTimings(
+                    captureMs = rec.captureWallMs,
+                    depthInferenceMs = depthResult.depthInferenceMs,
+                    segmentationMs = depthResult.segmentationMs,
+                    guidedFilterMs = depthResult.guidedFilterMs,
+                    cocMs = depthResult.cocMs,
+                    previewReadyMs = totalFinalMs,
+                    bokehRenderMs = if (halfBokehMs > 0L) halfBokehMs else fusedGpuMs,
+                    lumoGradeMs = compLutMs,
+                    encodeAndSaveMs = encMs,
+                    totalFinalMs = totalFinalMs,
+                    thermalStatusLabel = thermalLabel,
+                    depthBackendLabel = depthResult.backendLabel,
+                    framesMerged = 1,
+                    subjectLutName = resolvedSubjLabel,
+                    backgroundLutName = resolvedBgLabel,
+                    depthPro2FocalPx = depthResult.depthPro2FocalPx,
+                    bokehBackendLabel = gpuBackend,
+                    lutBackendLabel = if (wantLumo) gpuBackend else "Bypass",
+                    rawVsLumoMeanDelta = rawVsLumoDelta,
+                    sam2MaskCoveragePct = depthResult.sam2MaskCoveragePct,
+                    captureModeLabel = captureModeLabel,
+                    lensLabel = lensLabel,
+                    maskEngineName = depthResult.maskEngineName,
+                    parallelAiWallMs = depthResult.parallelAiWallMs,
+                    fusedGpuMs = fusedGpuMs
+                )
+
+                val orientSummary = "${CameraOrientation.surfaceRotationLabel(rec.surfaceRotation)} · " +
+                    "camRot=${rec.captureRotationDegrees}° (${rec.orientationSourceLabel}" +
+                    if (rec.orientationFlatFallback) ", flat-hold)" else ")"
+                val tierMp = (fw.toLong() * fh.toLong()) / 1_000_000L
+                val diagSourceLabel = "$captureModeLabel · $lensLabel → ${fw}×${fh} (${tierMp}MP)"
+                val fallbackNote = diagErrors.takeIf { it.isNotEmpty() }?.joinToString("; ")
+
+                PortraitDiagnosticLab.persistCheckpoint(
+                    context,
+                    PortraitDiagnosticLab.PersistedTelemetry(
+                        jobId = jobId,
+                        displayName = rec.baseName,
+                        stage = "COMPLETED",
+                        timestampMs = System.currentTimeMillis(),
+                        captureModeLabel = captureModeLabel,
+                        lensLabel = lensLabel,
+                        sourceResolutionLabel = diagSourceLabel,
+                        outputResolutionLabel = "${fw}×${fh}",
+                        framesMerged = 1,
+                        depthEngineName = depthResult.engineTelemetry,
+                        depthInferenceMs = depthResult.depthInferenceMs,
+                        depthPro2FocalPx = depthResult.depthPro2FocalPx,
+                        sam2EngineName = depthResult.maskEngineName,
+                        sam2Ms = depthResult.segmentationMs,
+                        sam2MaskCoveragePct = depthResult.sam2MaskCoveragePct,
+                        parallelAiWallMs = depthResult.parallelAiWallMs,
+                        bokehBackend = gpuBackend,
+                        bokehMs = if (halfBokehMs > 0L) halfBokehMs else fusedGpuMs,
+                        lutBackend = if (wantLumo) gpuBackend else "Bypass",
+                        lutMs = compLutMs,
+                        fusedGpuMs = fusedGpuMs,
+                        saveMs = encMs,
+                        rawVsLumoMeanRgbDelta = rawVsLumoDelta,
+                        subjectLutName = resolvedSubjLabel,
+                        backgroundLutName = resolvedBgLabel,
+                        rawOutputInfo = rawOutputInfo ?: "",
+                        lumoOutputInfo = lumoOutputInfo ?: "",
+                        totalRenderMs = totalFinalMs,
+                        thermalStatusLabel = thermalLabel,
+                        wbGridTelemetry = "Spectra Hardware ISP AWB",
+                        orientationSummary = orientSummary,
+                        focalDepth = depthResult.focalDepth,
+                        appliedAperture = rec.aperture,
+                        peakMemoryReport = depthResult.peakMemoryReport,
+                        errorsAndFallbacks = fallbackNote ?: ""
+                    )
+                )
+
+                PortraitDiagnosticLab.recordSnapshot(
+                    context = context,
+                    jobId = jobId,
+                    displayName = rec.baseName,
+                    sharpSource = crispPortrait,
+                    finalBokeh = lumoOutBmp ?: finalRawBmp,
+                    depth = depthResult,
+                    resolutionClass = ResolutionClass.SPECTRA_ISP_NATIVE,
+                    sourceResolutionLabel = diagSourceLabel,
+                    framesMerged = 1,
+                    fallbackReason = fallbackNote,
+                    appliedAperture = rec.aperture,
+                    orientationSummary = orientSummary,
+                    timings = timings,
+                    wbGridTelemetry = "Spectra Hardware ISP AWB",
+                    rawOutputInfo = rawOutputInfo,
+                    lumoOutputInfo = lumoOutputInfo,
+                    subjectLutName = resolvedSubjLabel,
+                    backgroundLutName = resolvedBgLabel
+                )
+
+                updateRecord(jobId) {
+                    it.copy(
+                        state = CaptureJobState.COMPLETED,
+                        previewUri = primaryUri,
+                        rawPortraitUri = rawPortraitUri,
+                        lumoUri = lumoPortraitUri,
+                        unblurredUri = rawPortraitUri,
+                        depthUri = savedDepthUri,
+                        width = fw,
+                        height = fh,
+                        resolutionClass = ResolutionClass.SPECTRA_ISP_NATIVE,
+                        sourceResolutionLabel = diagSourceLabel,
+                        framesMerged = 1,
+                        edgeSamMs = depthResult.segmentationMs,
+                        lumoGradeMs = compLutMs,
+                        rawOutputInfo = rawOutputInfo,
+                        lumoOutputInfo = lumoOutputInfo,
+                        failureReason = null,
+                        timings = timings
+                    )
+                }
+
+                withContext(Dispatchers.IO) { spoolDir.deleteRecursively() }
+                PortraitCheckpointStore.clearJob(context, jobId)
+                depthEngine.clearCacheEntry(jobId)
+                val savedLabel = when {
+                    rawPortraitUri != null && lumoPortraitUri != null -> "RAW + LUMO ${tierMp}MP"
+                    lumoPortraitUri != null -> "LUMO ${tierMp}MP"
+                    else -> "RAW ${tierMp}MP"
+                }
+                _statusToast.value = "$savedLabel saved · ${String.format(Locale.US, "%.1fs", totalFinalMs / 1000f)} ($gpuBackend)"
+            } finally {
+                if (lumoOutBmp != null && lumoOutBmp !== rawOutBmp && !lumoOutBmp.isRecycled) lumoOutBmp.recycle()
+                if (rawOutBmp != null && rawOutBmp !== crispPortrait && !rawOutBmp.isRecycled) rawOutBmp.recycle()
+                if (!crispPortrait.isRecycled) crispPortrait.recycle()
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val msg = t.message ?: t.javaClass.simpleName
+            val stackHead = t.stackTrace.firstOrNull()?.toString() ?: ""
+            PortraitDiagnosticLab.persistCheckpoint(
+                context,
+                PortraitDiagnosticLab.PersistedTelemetry(
+                    jobId = jobId,
+                    displayName = rec.baseName,
+                    stage = "FAILED",
+                    timestampMs = System.currentTimeMillis(),
+                    captureModeLabel = captureModeLabel,
+                    lensLabel = lensLabel,
+                    thermalStatusLabel = thermalLabel,
+                    errorsAndFallbacks = "$msg @ $stackHead"
+                )
+            )
+            updateRecord(jobId) { it.copy(state = CaptureJobState.FAILED, failureReason = msg) }
+            _statusToast.value = "Portrait failed: $msg"
         }
     }
 
@@ -788,10 +1286,12 @@ class PortraitJobManager(
                     )
                 }
                 val previewReadyMs = ((System.nanoTime() - startWallNs) / 1_000_000L).coerceAtLeast(1L)
-                if (prevSave?.uri != null && previewBokeh != null) {
-                    tempPreviewUri = prevSave.uri
-                    val pw = previewBokeh.width
-                    val ph = previewBokeh.height
+                val previewUriSaved = prevSave?.uri
+                val previewBmpSafe = previewBokeh
+                if (previewUriSaved != null && previewBmpSafe != null) {
+                    tempPreviewUri = previewUriSaved
+                    val pw = previewBmpSafe.width
+                    val ph = previewBmpSafe.height
                     val dr = depthResult
                     updateRecord(jobId) {
                         it.copy(
@@ -1006,8 +1506,15 @@ class PortraitJobManager(
                     mediaRepo.deleteUri(tempPreviewUri)
                 }
 
-                val totalFinalMs = ((System.nanoTime() - startWallNs) / 1_000_000L).coerceAtLeast(1L)
+                val commitElapsed = SystemClock.elapsedRealtime()
+                val rawSeqMinMs = rec.captureWallMs + rec.rawSaveMs + header.srMergeMs + depthResult.parallelAiWallMs + bokehMs + lumoGradeMs + encMs
+                val totalFinalMs = PortraitDiagnosticLab.computeTrueTotalWallMs(
+                    shutterElapsedMs = rec.shutterElapsedMs,
+                    commitElapsedMs = commitElapsed,
+                    minPhaseSumMs = rawSeqMinMs
+                )
                 val prevReadyMs = _jobs.value.firstOrNull { it.jobId == jobId }?.timings?.previewReadyMs ?: totalFinalMs
+                val lensLabel = "${rec.focalPreset.label} (${rec.focalPreset.equivMm}mm)"
                 val timings = RenderStageTimings(
                     captureMs = rec.captureWallMs,
                     rawSaveMs = rec.rawSaveMs,
@@ -1040,7 +1547,12 @@ class PortraitJobManager(
                     lutBackendLabel = lutBackend,
                     rawVsLumoMeanDelta = rawVsLumoDelta,
                     postRawSensitivityBoost = postRawBoost,
-                    sam2MaskCoveragePct = depthResult.sam2MaskCoveragePct
+                    sam2MaskCoveragePct = depthResult.sam2MaskCoveragePct,
+                    captureModeLabel = "Pro RAW Burst",
+                    lensLabel = lensLabel,
+                    maskEngineName = depthResult.maskEngineName,
+                    parallelAiWallMs = depthResult.parallelAiWallMs,
+                    fusedGpuMs = bokehMs + lumoGradeMs
                 )
 
                 val orientSummary = "${CameraOrientation.surfaceRotationLabel(rec.surfaceRotation)} · " +
@@ -1060,6 +1572,8 @@ class PortraitJobManager(
                         displayName = rec.baseName,
                         stage = "COMPLETED",
                         timestampMs = System.currentTimeMillis(),
+                        captureModeLabel = "Pro RAW Burst",
+                        lensLabel = lensLabel,
                         sourceResolutionLabel = diagSourceLabel,
                         outputResolutionLabel = "${fw}×${fh}",
                         framesMerged = header.framesMerged,
@@ -1070,19 +1584,23 @@ class PortraitJobManager(
                         depthEngineName = depthResult.engineTelemetry,
                         depthInferenceMs = depthResult.depthInferenceMs,
                         depthPro2FocalPx = depthResult.depthPro2FocalPx,
-                        sam2EngineName = depthResult.edgeSamTelemetry,
-                        sam2Ms = depthResult.edgeSamMs,
+                        sam2EngineName = depthResult.maskEngineName,
+                        sam2Ms = depthResult.segmentationMs,
                         sam2MaskCoveragePct = depthResult.sam2MaskCoveragePct,
+                        parallelAiWallMs = depthResult.parallelAiWallMs,
                         bokehBackend = bokehBackend,
                         bokehMs = bokehMs,
                         lutBackend = lutBackend,
                         lutMs = lumoGradeMs,
+                        fusedGpuMs = bokehMs + lumoGradeMs,
+                        saveMs = encMs,
                         rawVsLumoMeanRgbDelta = rawVsLumoDelta,
                         subjectLutName = resolvedSubjLutLabel,
                         backgroundLutName = resolvedBgLutLabel,
                         rawOutputInfo = rawOutputInfo ?: "",
                         lumoOutputInfo = lumoOutputInfo ?: "",
                         totalRenderMs = totalFinalMs,
+                        thermalStatusLabel = budget.thermalLabel,
                         wbGridTelemetry = wbTelemetryStr,
                         orientationSummary = orientSummary,
                         focalDepth = depthResult.focalDepth,
@@ -1215,13 +1733,17 @@ class PortraitJobManager(
                 }.onSuccess { return it to preferredLabel }
             }
         }
+        val isSubj = defaultAsset == CubeLutEngine.DEFAULT_SUBJECT_ASSET
+        val fallbackLabel = if (isSubj) CubeLutEngine.DEFAULT_SUBJECT_LABEL else CubeLutEngine.DEFAULT_BACKGROUND_LABEL
+        synchronized(lutCacheLock) {
+            val hit = if (isSubj) cachedBuiltInSubjLut else cachedBuiltInBgLut
+            if (hit != null) return hit to fallbackLabel
+        }
         return runCatching {
             context.assets.open(defaultAsset).use { CubeLutEngine.parseCube(it, defaultAsset) }
         }.map { lut ->
-            val fallbackLabel = if (defaultAsset == CubeLutEngine.DEFAULT_SUBJECT_ASSET) {
-                CubeLutEngine.DEFAULT_SUBJECT_LABEL
-            } else {
-                CubeLutEngine.DEFAULT_BACKGROUND_LABEL
+            synchronized(lutCacheLock) {
+                if (isSubj) cachedBuiltInSubjLut = lut else cachedBuiltInBgLut = lut
             }
             lut to fallbackLabel
         }.getOrElse {
@@ -1540,6 +2062,8 @@ class PortraitJobManager(
                     put("createdMs", r.createdMs)
                     put("isPortrait", r.isPortrait)
                     put("useRawMfsr", r.useRawMfsr)
+                    put("useSpectraIsp", r.useSpectraIsp)
+                    put("shutterElapsedMs", r.shutterElapsedMs)
                     put("outputResolution", r.outputResolution.name)
                     put("depthQualityMode", r.depthQualityMode.name)
                     put("formatMode", r.formatMode.name)
@@ -1611,10 +2135,10 @@ class PortraitJobManager(
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
             val state = runCatching { CaptureJobState.valueOf(o.getString("state")) }.getOrDefault(CaptureJobState.FAILED)
-            val focal = runCatching { FocalPreset.valueOf(o.optString("focalPreset", FocalPreset.PORTRAIT_3X.name)) }.getOrDefault(FocalPreset.PORTRAIT_3X)
+            val focal = runCatching { FocalPreset.valueOf(o.optString("focalPreset", FocalPreset.STANDARD_2X.name)) }.getOrDefault(FocalPreset.STANDARD_2X)
             val fmt = runCatching { CompanionFormat.valueOf(o.optString("companionFormat", CompanionFormat.JPEG_100.name)) }.getOrDefault(CompanionFormat.JPEG_100)
             val outRes = runCatching { OutputResolution.valueOf(o.optString("outputResolution", OutputResolution.SUPER_RES_24MP.name)) }.getOrDefault(OutputResolution.SUPER_RES_24MP)
-            val dQuality = runCatching { DepthQualityMode.valueOf(o.optString("depthQualityMode", DepthQualityMode.DEPTH_PRO_ULTRA.name)) }.getOrDefault(DepthQualityMode.DEPTH_PRO_ULTRA)
+            val dQuality = runCatching { DepthQualityMode.valueOf(o.optString("depthQualityMode", DepthQualityMode.FAST_DEPTH_DAV2.name)) }.getOrDefault(DepthQualityMode.FAST_DEPTH_DAV2)
             val fMode = runCatching { FormatMode.valueOf(o.optString("formatMode", FormatMode.RAW_PLUS_LUMO.name)) }.getOrDefault(FormatMode.RAW_PLUS_LUMO)
             val resClass = if (o.has("resolutionClass")) {
                 runCatching { ResolutionClass.valueOf(o.getString("resolutionClass")) }.getOrNull()
@@ -1629,6 +2153,8 @@ class PortraitJobManager(
                     createdMs = o.optLong("createdMs", System.currentTimeMillis()),
                     isPortrait = o.optBoolean("isPortrait", true),
                     useRawMfsr = o.optBoolean("useRawMfsr", false),
+                    useSpectraIsp = o.optBoolean("useSpectraIsp", false),
+                    shutterElapsedMs = o.optLong("shutterElapsedMs", 0L),
                     outputResolution = outRes,
                     depthQualityMode = dQuality,
                     formatMode = fMode,

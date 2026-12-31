@@ -31,15 +31,30 @@ object PortraitDiagnosticLab {
     private const val DIAG_THUMBS_DIR = "last_diag"
 
     enum class LayerView(val shortLabel: String, val description: String) {
-        ORIGINAL("Original", "Upright calibrated source ROI (no blur)"),
+        ORIGINAL("Original", "Upright calibrated source frame (no blur)"),
         RESOLUTION("Res Audit", "Native source vs output resolution honesty report"),
-        RAW_DEPTH("Raw Depth", "Apple Depth Pro 2-S INT8 / DA-V2 disparity"),
+        RAW_DEPTH("Raw Depth", "DA-V2 Small INT8 / Apple Depth Pro 2-S disparity"),
         REFINED_DEPTH("Refined Depth", "RGB-guided depth map (flat walls stay uniform)"),
-        SUBJECT_CONF("Subject Conf", "SAM 2.1 / ML Kit raw foreground probability map"),
+        SUBJECT_CONF("Subject Conf", "ML Kit full/multi subject or depth-connected mask"),
         ALPHA_MATTE("Alpha Matte", "RGB-guided hair/shoulder alpha matte"),
-        FOCAL_PLANE("Focal Plane", "Green band marks sharp z_focus ± dead-zone"),
+        FOCAL_PLANE("Focal Plane", "Green band marks sharp z_focus ± sharpBand"),
         COC_MAP("CoC Map", "Continuous physical Circle-of-Confusion heatmap"),
-        FINAL_BOKEH("Final Bokeh", "Linear-HDR occlusion-aware bokeh + Dual LUT")
+        FINAL_BOKEH("Final Bokeh", "Half-res Vogel optical bokeh + MRT Dual LUT")
+    }
+
+    /**
+     * Computes TRUE end-to-end wall-clock time from shutter press (`SystemClock.elapsedRealtime()`)
+     * to final MediaStore `IS_PENDING = 0` commit, strictly `>=` the sum of sequential phases.
+     */
+    fun computeTrueTotalWallMs(
+        shutterElapsedMs: Long,
+        commitElapsedMs: Long,
+        minPhaseSumMs: Long
+    ): Long {
+        val wall = if (shutterElapsedMs > 0L && commitElapsedMs >= shutterElapsedMs) {
+            commitElapsedMs - shutterElapsedMs
+        } else 0L
+        return maxOf(wall, minPhaseSumMs).coerceAtLeast(1L)
     }
 
     data class PersistedTelemetry(
@@ -47,6 +62,8 @@ object PortraitDiagnosticLab {
         val displayName: String = "",
         val stage: String = "CAPTURE_START",
         val timestampMs: Long = 0L,
+        val captureModeLabel: String = "Spectra ISP 16MP",
+        val lensLabel: String = "2x (50mm)",
         val sourceResolutionLabel: String = "",
         val outputResolutionLabel: String = "",
         val framesMerged: Int = 0,
@@ -54,22 +71,26 @@ object PortraitDiagnosticLab {
         val hdrShortFramesMerged: Int = 0,
         val postRawSensitivityBoost: Int = 100,
         val burstMergeMs: Long = 0L,
-        val depthEngineName: String = "Apple Depth Pro 2-S INT8",
+        val depthEngineName: String = "DA-V2 Small INT8 252×336",
         val depthInferenceMs: Long = 0L,
         val depthPro2FocalPx: Float = 0f,
-        val sam2EngineName: String = "SAM 2.1 Hiera-Small",
+        val sam2EngineName: String = "ML Kit Subject Seg",
         val sam2Ms: Long = 0L,
         val sam2MaskCoveragePct: Float = 0f,
-        val bokehBackend: String = "CPU",
+        val parallelAiWallMs: Long = 0L,
+        val bokehBackend: String = "GLES30-MRT",
         val bokehMs: Long = 0L,
-        val lutBackend: String = "CPU",
+        val lutBackend: String = "GLES30-MRT",
         val lutMs: Long = 0L,
+        val fusedGpuMs: Long = 0L,
+        val saveMs: Long = 0L,
         val rawVsLumoMeanRgbDelta: Float = 0f,
         val subjectLutName: String = "",
         val backgroundLutName: String = "",
         val rawOutputInfo: String = "",
         val lumoOutputInfo: String = "",
         val totalRenderMs: Long = 0L,
+        val thermalStatusLabel: String = "Nominal",
         val wbGridTelemetry: String = "48-zone (6×8) · Neutral",
         val orientationSummary: String = "",
         val focalDepth: Float = 0.72f,
@@ -92,12 +113,14 @@ object PortraitDiagnosticLab {
                 }
                 append('"')
             }
-            return buildString(512) {
+            return buildString(640) {
                 append('{')
                 append("\"jobId\":").append(esc(jobId)).append(',')
                 append("\"displayName\":").append(esc(displayName)).append(',')
                 append("\"stage\":").append(esc(stage)).append(',')
                 append("\"timestampMs\":").append(timestampMs).append(',')
+                append("\"captureModeLabel\":").append(esc(captureModeLabel)).append(',')
+                append("\"lensLabel\":").append(esc(lensLabel)).append(',')
                 append("\"sourceResolutionLabel\":").append(esc(sourceResolutionLabel)).append(',')
                 append("\"outputResolutionLabel\":").append(esc(outputResolutionLabel)).append(',')
                 append("\"framesMerged\":").append(framesMerged).append(',')
@@ -111,16 +134,20 @@ object PortraitDiagnosticLab {
                 append("\"sam2EngineName\":").append(esc(sam2EngineName)).append(',')
                 append("\"sam2Ms\":").append(sam2Ms).append(',')
                 append("\"sam2MaskCoveragePct\":").append(if (sam2MaskCoveragePct.isFinite()) sam2MaskCoveragePct else 0f).append(',')
+                append("\"parallelAiWallMs\":").append(parallelAiWallMs).append(',')
                 append("\"bokehBackend\":").append(esc(bokehBackend)).append(',')
                 append("\"bokehMs\":").append(bokehMs).append(',')
                 append("\"lutBackend\":").append(esc(lutBackend)).append(',')
                 append("\"lutMs\":").append(lutMs).append(',')
+                append("\"fusedGpuMs\":").append(fusedGpuMs).append(',')
+                append("\"saveMs\":").append(saveMs).append(',')
                 append("\"rawVsLumoMeanRgbDelta\":").append(if (rawVsLumoMeanRgbDelta.isFinite()) rawVsLumoMeanRgbDelta else 0f).append(',')
                 append("\"subjectLutName\":").append(esc(subjectLutName)).append(',')
                 append("\"backgroundLutName\":").append(esc(backgroundLutName)).append(',')
                 append("\"rawOutputInfo\":").append(esc(rawOutputInfo)).append(',')
                 append("\"lumoOutputInfo\":").append(esc(lumoOutputInfo)).append(',')
                 append("\"totalRenderMs\":").append(totalRenderMs).append(',')
+                append("\"thermalStatusLabel\":").append(esc(thermalStatusLabel)).append(',')
                 append("\"wbGridTelemetry\":").append(esc(wbGridTelemetry)).append(',')
                 append("\"orientationSummary\":").append(esc(orientationSummary)).append(',')
                 append("\"focalDepth\":").append(if (focalDepth.isFinite()) focalDepth else 0.72f).append(',')
@@ -192,6 +219,8 @@ object PortraitDiagnosticLab {
                     displayName = m["displayName"] ?: "",
                     stage = m["stage"] ?: "UNKNOWN",
                     timestampMs = m["timestampMs"]?.toLongOrNull() ?: 0L,
+                    captureModeLabel = m["captureModeLabel"] ?: "Spectra ISP 16MP",
+                    lensLabel = m["lensLabel"] ?: "2x (50mm)",
                     sourceResolutionLabel = m["sourceResolutionLabel"] ?: "",
                     outputResolutionLabel = m["outputResolutionLabel"] ?: "",
                     framesMerged = m["framesMerged"]?.toIntOrNull() ?: 0,
@@ -199,22 +228,26 @@ object PortraitDiagnosticLab {
                     hdrShortFramesMerged = m["hdrShortFramesMerged"]?.toIntOrNull() ?: 0,
                     postRawSensitivityBoost = m["postRawSensitivityBoost"]?.toIntOrNull() ?: 100,
                     burstMergeMs = m["burstMergeMs"]?.toLongOrNull() ?: 0L,
-                    depthEngineName = m["depthEngineName"] ?: "Apple Depth Pro 2-S INT8",
+                    depthEngineName = m["depthEngineName"] ?: "DA-V2 Small INT8",
                     depthInferenceMs = m["depthInferenceMs"]?.toLongOrNull() ?: 0L,
                     depthPro2FocalPx = m["depthPro2FocalPx"]?.toFloatOrNull() ?: 0f,
-                    sam2EngineName = m["sam2EngineName"] ?: "SAM 2.1 Hiera-Small",
+                    sam2EngineName = m["sam2EngineName"] ?: "ML Kit Subject Seg",
                     sam2Ms = m["sam2Ms"]?.toLongOrNull() ?: 0L,
                     sam2MaskCoveragePct = m["sam2MaskCoveragePct"]?.toFloatOrNull() ?: 0f,
-                    bokehBackend = m["bokehBackend"] ?: "CPU",
+                    parallelAiWallMs = m["parallelAiWallMs"]?.toLongOrNull() ?: 0L,
+                    bokehBackend = m["bokehBackend"] ?: "GLES30-MRT",
                     bokehMs = m["bokehMs"]?.toLongOrNull() ?: 0L,
-                    lutBackend = m["lutBackend"] ?: "CPU",
+                    lutBackend = m["lutBackend"] ?: "GLES30-MRT",
                     lutMs = m["lutMs"]?.toLongOrNull() ?: 0L,
+                    fusedGpuMs = m["fusedGpuMs"]?.toLongOrNull() ?: 0L,
+                    saveMs = m["saveMs"]?.toLongOrNull() ?: 0L,
                     rawVsLumoMeanRgbDelta = m["rawVsLumoMeanRgbDelta"]?.toFloatOrNull() ?: 0f,
                     subjectLutName = m["subjectLutName"] ?: "",
                     backgroundLutName = m["backgroundLutName"] ?: "",
                     rawOutputInfo = m["rawOutputInfo"] ?: "",
                     lumoOutputInfo = m["lumoOutputInfo"] ?: "",
                     totalRenderMs = m["totalRenderMs"]?.toLongOrNull() ?: 0L,
+                    thermalStatusLabel = m["thermalStatusLabel"] ?: "Nominal",
                     wbGridTelemetry = m["wbGridTelemetry"] ?: "48-zone (6×8) · Neutral",
                     orientationSummary = m["orientationSummary"] ?: "",
                     focalDepth = m["focalDepth"]?.toFloatOrNull() ?: 0.72f,
@@ -329,7 +362,9 @@ object PortraitDiagnosticLab {
                 depthInferenceMs = tel.depthInferenceMs,
                 bokehRenderMs = tel.bokehMs,
                 lumoGradeMs = tel.lutMs,
+                encodeAndSaveMs = tel.saveMs,
                 totalFinalMs = tel.totalRenderMs,
+                thermalStatusLabel = tel.thermalStatusLabel,
                 framesMerged = tel.framesMerged,
                 framesRejected = tel.framesRejected,
                 hdrShortFramesMerged = tel.hdrShortFramesMerged,
@@ -342,7 +377,12 @@ object PortraitDiagnosticLab {
                 lutBackendLabel = tel.lutBackend,
                 rawVsLumoMeanDelta = tel.rawVsLumoMeanRgbDelta,
                 postRawSensitivityBoost = tel.postRawSensitivityBoost,
-                sam2MaskCoveragePct = tel.sam2MaskCoveragePct
+                sam2MaskCoveragePct = tel.sam2MaskCoveragePct,
+                captureModeLabel = tel.captureModeLabel,
+                lensLabel = tel.lensLabel,
+                maskEngineName = tel.sam2EngineName,
+                parallelAiWallMs = tel.parallelAiWallMs,
+                fusedGpuMs = tel.fusedGpuMs
             ),
             originalThumb = orig,
             finalBokehThumb = final,

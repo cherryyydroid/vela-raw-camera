@@ -84,8 +84,9 @@ float highlightGain(float lum) {
 }
 float signedCocFn(float z, float alpha) {
     if (uBlurActive <= 0.01) return 0.0;
+    if (alpha >= 0.85) return 0.0;
     float delta = z - uFocalDepth;
-    if (alpha >= 0.72 && delta <= uDeadZone * 1.6) return 0.0;
+    if (alpha >= 0.72 && delta <= uDeadZone * 1.8) return 0.0;
     float ad = abs(delta);
     if (ad <= uDeadZone) return 0.0;
     float mag = clamp((ad - uDeadZone) * uCocGain, 0.0, 1.0);
@@ -93,7 +94,7 @@ float signedCocFn(float z, float alpha) {
     if (delta > 0.0) {
         return clamp(sm * 0.82 * (1.0 - alpha), 0.0, 1.0);
     }
-    return -clamp(sm * (1.0 - alpha * 0.85), 0.0, 1.0);
+    return -clamp(sm * (1.0 - alpha * 0.90), 0.0, 1.0);
 }
 
 void main() {
@@ -240,6 +241,580 @@ void main() {
     fragColor = vec4(finalSrgb, 1.0);
 }
 """
+
+    data class FusedMrtResult(
+        val rawBitmap: Bitmap,
+        val lumoBitmap: Bitmap?,
+        val backendLabel: String,
+        val bokehHalfMs: Long,
+        val compositeLutMs: Long
+    )
+
+    // Step 3a: Half-resolution (W/2 × H/2) linear-RGB 36-tap Vogel/Poisson circular disc bokeh.
+    private const val HALF_BOKEH_FRAG_SHADER = """#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uColor;       // Full-res ISP sharp image uploaded ONCE
+uniform sampler2D uDepthMatte;  // R = inverseDepth [0..1], G = subjectMatte [0..1]
+uniform vec2 uHalfTexelSize;
+uniform float uFocalDepth;
+uniform float uSharpBand;
+uniform float uCocGain;
+uniform float uMaxRadiusPx;
+uniform float uBlurActive;
+out vec4 fragColor;
+
+vec3 srgbToLinear(vec3 c) {
+    vec3 lo = c / 12.92;
+    vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
+    return mix(hi, lo, step(c, vec3(0.04045)));
+}
+vec3 linearToSrgb(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    vec3 lo = c * 12.92;
+    vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+    return mix(hi, lo, step(c, vec3(0.0031308)));
+}
+float highlightGain(float lum) {
+    if (lum <= 0.70) return 1.0;
+    float e = (lum - 0.70) / 0.30;
+    return 1.0 + e * e * 3.0;
+}
+float signedCocFn(float z, float alpha) {
+    if (uBlurActive <= 0.01) return 0.0;
+    if (alpha >= 0.85) return 0.0;
+    float delta = z - uFocalDepth;
+    if (alpha >= 0.72 && delta <= uSharpBand * 1.8) return 0.0;
+    float ad = abs(delta);
+    if (ad <= uSharpBand) return 0.0;
+    float mag = clamp((ad - uSharpBand) * uCocGain, 0.0, 1.0);
+    float sm = mag * mag * (3.0 - 2.0 * mag);
+    if (delta > 0.0) {
+        return clamp(sm * 0.82 * (1.0 - alpha), 0.0, 1.0);
+    }
+    return -clamp(sm * (1.0 - alpha * 0.90), 0.0, 1.0);
+}
+
+void main() {
+    vec3 centerLin = srgbToLinear(texture(uColor, vUv).rgb);
+    vec2 dm = texture(uDepthMatte, vUv).rg;
+    float z = dm.r;
+    float rawAlpha = clamp(dm.g, 0.0, 1.0);
+    float alpha = smoothstep(0.10, 0.90, rawAlpha);
+    float coc = signedCocFn(z, rawAlpha);
+
+    float bgCoc = clamp(-coc, 0.0, 1.0);
+    float bgRad = bgCoc * uMaxRadiusPx;
+    vec3 bgLin = centerLin;
+
+    // 36-tap Vogel/Poisson golden-angle circular aperture disc gather in linear HDR light
+    const float GOLDEN = 2.39996323;
+    const int TAPS = 36;
+    if (bgRad >= 0.75 && alpha < 0.985) {
+        vec3 acc = vec3(0.0);
+        float wSum = 0.0;
+        float selfW = (1.0 - smoothstep(0.18, 0.72, rawAlpha)) * (coc < -0.02 ? 1.0 : 0.10 * (1.0 - rawAlpha));
+        if (selfW > 0.001) {
+            float lum = dot(centerLin, vec3(0.2126, 0.7152, 0.0722));
+            float w = selfW * highlightGain(lum);
+            acc += centerLin * w;
+            wSum += w;
+        }
+        for (int i = 0; i < TAPS; i++) {
+            float frac = sqrt((float(i) + 0.5) / float(TAPS));
+            float ang = float(i) * GOLDEN;
+            vec2 off = vec2(cos(ang), sin(ang)) * (frac * bgRad) * uHalfTexelSize;
+            vec2 suv = clamp(vUv + off, vec2(0.0), vec2(1.0));
+            vec2 sdm = texture(uDepthMatte, suv).rg;
+            float sa = clamp(sdm.g, 0.0, 1.0);
+            float sc = signedCocFn(sdm.r, sa);
+            // Strict subject alpha occlusion: bright backgrounds never bleed halos onto hair/edges.
+            float mW = (1.0 - smoothstep(0.18, 0.72, sa)) * (sc < -0.02 ? 1.0 : 0.10 * (1.0 - sa));
+            if (mW <= 0.001) continue;
+            vec3 sLin = srgbToLinear(texture(uColor, suv).rgb);
+            float sLum = dot(sLin, vec3(0.2126, 0.7152, 0.0722));
+            float tw = exp(-frac * frac * 0.24) * mW * highlightGain(sLum);
+            acc += sLin * tw;
+            wSum += tw;
+        }
+        if (wSum > 0.0001) bgLin = acc / wSum;
+    }
+
+    vec3 compLin = mix(bgLin, centerLin, alpha);
+    if (abs(coc) < 0.01 && alpha < 0.10) compLin = centerLin;
+
+    // Soft foreground-in-front-of-subject scatter stored with coverage in alpha channel
+    float fgSearchRad = max(1.0, uMaxRadiusPx * 0.65);
+    float fgCov = 0.0;
+    if (alpha > 0.05 || coc > 0.05) {
+        vec3 fgAcc = vec3(0.0);
+        float fgWSum = 0.0;
+        float fgA = 0.0;
+        for (int i = 0; i < TAPS; i++) {
+            float frac = sqrt((float(i) + 0.5) / float(TAPS));
+            float ang = float(i) * GOLDEN;
+            vec2 off = vec2(cos(ang), sin(ang)) * (frac * fgSearchRad) * uHalfTexelSize;
+            vec2 suv = clamp(vUv + off, vec2(0.0), vec2(1.0));
+            vec2 sdm = texture(uDepthMatte, suv).rg;
+            float sa = clamp(sdm.g, 0.0, 1.0);
+            float sc = signedCocFn(sdm.r, sa);
+            float fMask = (sc > 0.06 && sa < 0.35) ? clamp(sc, 0.0, 1.0) : 0.0;
+            if (fMask <= 0.04) continue;
+            float reach = fMask * 0.95;
+            if (frac <= reach) {
+                float feather = smoothstep(reach, reach * 0.25, frac);
+                float tw = exp(-frac * frac * 0.24) * feather * fMask;
+                vec3 sLin = srgbToLinear(texture(uColor, suv).rgb);
+                float spec = highlightGain(dot(sLin, vec3(0.2126, 0.7152, 0.0722)));
+                fgAcc += sLin * tw * spec;
+                fgWSum += tw * spec;
+                fgA += feather * fMask * 0.072;
+            }
+        }
+        if (fgWSum > 0.0001 && fgA > 0.001) {
+            float ovA = clamp(fgA, 0.0, 0.78);
+            compLin = mix(compLin, fgAcc / fgWSum, ovA);
+            fgCov = ovA;
+        }
+    }
+    if (coc > 0.08 && rawAlpha < 0.25) fgCov = 1.0;
+
+    fragColor = vec4(linearToSrgb(compLin), clamp(fgCov, 0.0, 1.0));
+}
+"""
+
+    // Step 3b: Single fused full-res composite + MRT Dual .cube 3D LUT pass!
+    private const val FUSED_MRT_FRAG_SHADER = """#version 300 es
+precision highp float;
+precision highp sampler3D;
+in vec2 vUv;
+uniform sampler2D uFullColor;
+uniform sampler2D uHalfBokeh;   // RGB = bokeh sRGB, A = foreground scatter coverage
+uniform sampler2D uDepthMatte;  // R = inverseDepth, G = refined subject matte
+uniform sampler2D uWbGrid;
+uniform sampler3D uSubjectLut;
+uniform sampler3D uBgLut;
+uniform float uFocalDepth;
+uniform float uSharpBand;
+uniform float uCocGain;
+uniform float uBlurActive;
+uniform float uSubjLutScale;
+uniform float uSubjLutBias;
+uniform float uBgLutScale;
+uniform float uBgLutBias;
+uniform float uIntensity;
+uniform float uApplyWb;
+layout(location = 0) out vec4 fragRaw;
+layout(location = 1) out vec4 fragLumo;
+
+vec3 srgbToLinear(vec3 c) {
+    vec3 lo = c / 12.92;
+    vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
+    return mix(hi, lo, step(c, vec3(0.04045)));
+}
+vec3 linearToSrgb(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    vec3 lo = c * 12.92;
+    vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+    return mix(hi, lo, step(c, vec3(0.0031308)));
+}
+float signedCocFn(float z, float alpha) {
+    if (uBlurActive <= 0.01) return 0.0;
+    if (alpha >= 0.85) return 0.0;
+    float delta = z - uFocalDepth;
+    if (alpha >= 0.72 && delta <= uSharpBand * 1.8) return 0.0;
+    float ad = abs(delta);
+    if (ad <= uSharpBand) return 0.0;
+    float mag = clamp((ad - uSharpBand) * uCocGain, 0.0, 1.0);
+    float sm = mag * mag * (3.0 - 2.0 * mag);
+    if (delta > 0.0) {
+        return clamp(sm * 0.82 * (1.0 - alpha), 0.0, 1.0);
+    }
+    return -clamp(sm * (1.0 - alpha * 0.90), 0.0, 1.0);
+}
+
+void main() {
+    vec3 sharpSrgb = texture(uFullColor, vUv).rgb;
+    vec4 bokehSample = texture(uHalfBokeh, vUv);
+    vec2 dm = texture(uDepthMatte, vUv).rg;
+    float z = dm.r;
+    float alpha = clamp(dm.g, 0.0, 1.0);
+    float coc = signedCocFn(z, alpha);
+
+    float sharpMix = 1.0;
+    if (uBlurActive > 0.01) {
+        if (coc > 0.08 && alpha < 0.25) {
+            sharpMix = 0.0;
+        } else {
+            float focalSharp = 1.0 - smoothstep(0.01, 0.14, abs(coc));
+            float baseSharp = max(smoothstep(0.18, 0.82, alpha), focalSharp * (1.0 - smoothstep(0.08, 0.35, coc)));
+            sharpMix = clamp(baseSharp * (1.0 - bokehSample.a), 0.0, 1.0);
+        }
+    }
+    vec3 rawSrgb = clamp(mix(bokehSample.rgb, sharpSrgb, sharpMix), 0.0, 1.0);
+    fragRaw = vec4(rawSrgb, 1.0);
+
+    vec3 wbSrgb = rawSrgb;
+    if (uApplyWb > 0.5) {
+        vec2 wbEnc = texture(uWbGrid, vUv).rg;
+        vec2 wbGain = clamp(wbEnc + vec2(0.5), vec2(0.75), vec2(1.30));
+        vec3 lin = srgbToLinear(rawSrgb);
+        lin.r *= wbGain.r;
+        lin.b *= wbGain.g;
+        wbSrgb = linearToSrgb(clamp(lin, 0.0, 1.0));
+    }
+    float subjMix = smoothstep(0.18, 0.82, alpha);
+    vec3 subOut = texture(uSubjectLut, wbSrgb * uSubjLutScale + vec3(uSubjLutBias)).rgb;
+    vec3 bgOut = texture(uBgLut, wbSrgb * uBgLutScale + vec3(uBgLutBias)).rgb;
+    vec3 lutOut = mix(bgOut, subOut, subjMix);
+    fragLumo = vec4(clamp(mix(wbSrgb, lutOut, clamp(uIntensity, 0.0, 1.0)), 0.0, 1.0), 1.0);
+}
+"""
+
+    // Single-target fallback for RAW-only or non-MRT GPUs (reuses identical textures).
+    private const val COMPOSITE_ONLY_FRAG_SHADER = """#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uFullColor;
+uniform sampler2D uHalfBokeh;
+uniform sampler2D uDepthMatte;
+uniform float uFocalDepth;
+uniform float uSharpBand;
+uniform float uCocGain;
+uniform float uBlurActive;
+out vec4 fragColor;
+
+float signedCocFn(float z, float alpha) {
+    if (uBlurActive <= 0.01) return 0.0;
+    if (alpha >= 0.85) return 0.0;
+    float delta = z - uFocalDepth;
+    if (alpha >= 0.72 && delta <= uSharpBand * 1.8) return 0.0;
+    float ad = abs(delta);
+    if (ad <= uSharpBand) return 0.0;
+    float mag = clamp((ad - uSharpBand) * uCocGain, 0.0, 1.0);
+    float sm = mag * mag * (3.0 - 2.0 * mag);
+    if (delta > 0.0) {
+        return clamp(sm * 0.82 * (1.0 - alpha), 0.0, 1.0);
+    }
+    return -clamp(sm * (1.0 - alpha * 0.90), 0.0, 1.0);
+}
+
+void main() {
+    vec3 sharpSrgb = texture(uFullColor, vUv).rgb;
+    vec4 bokehSample = texture(uHalfBokeh, vUv);
+    vec2 dm = texture(uDepthMatte, vUv).rg;
+    float z = dm.r;
+    float alpha = clamp(dm.g, 0.0, 1.0);
+    float coc = signedCocFn(z, alpha);
+    float sharpMix = 1.0;
+    if (uBlurActive > 0.01) {
+        if (coc > 0.08 && alpha < 0.25) {
+            sharpMix = 0.0;
+        } else {
+            float focalSharp = 1.0 - smoothstep(0.01, 0.14, abs(coc));
+            float baseSharp = max(smoothstep(0.18, 0.82, alpha), focalSharp * (1.0 - smoothstep(0.08, 0.35, coc)));
+            sharpMix = clamp(baseSharp * (1.0 - bokehSample.a), 0.0, 1.0);
+        }
+    }
+    fragColor = vec4(clamp(mix(bokehSample.rgb, sharpSrgb, sharpMix), 0.0, 1.0), 1.0);
+}
+"""
+
+    /**
+     * Flagship single-pass GPU portrait pipeline (~0.4–0.6s on Adreno 619):
+     * - Uploads full-res ISP image + working-res depth/matte ONCE to GPU.
+     * - **Step 3a**: Half-resolution (`W/2 × H/2`) linear-HDR 36-tap Vogel disc bokeh pass.
+     * - **Step 3b**: Single full-res **MRT** (`GL_COLOR_ATTACHMENT0` = Neutral RAW,
+     *   `GL_COLOR_ATTACHMENT1` = Dual `.cube` 3D LUT LUMO) pass with fast `copyPixelsFromBuffer`
+     *   readback (automatic 2-target fallback if MRT is unavailable).
+     */
+    fun renderFusedPortraitMrtGles30(
+        sharpSource: Bitmap,
+        invDepth: FloatArray,
+        subjectMatte: FloatArray,
+        dmW: Int,
+        dmH: Int,
+        focalDepth: Float,
+        fStop: Float,
+        wbGrid: LumoColorEngine.SpatialWbGrid,
+        applyWbCorrection: Boolean,
+        subjectLut: CubeLutEngine.CubeLut3D?,
+        backgroundLut: CubeLutEngine.CubeLut3D?,
+        lutIntensity: Float,
+        wantLumo: Boolean
+    ): FusedMrtResult? {
+        val fullW = sharpSource.width
+        val fullH = sharpSource.height
+        val byteCountLong = fullW.toLong() * fullH.toLong() * 4L
+        if (fullW <= 0 || fullH <= 0 || byteCountLong > 128L * 1024L * 1024L) return null
+        if (invDepth.size < dmW * dmH || subjectMatte.size < dmW * dmH) return null
+
+        val needLumo = wantLumo && subjectLut != null && backgroundLut != null
+        val halfW = (fullW / 2).coerceAtLeast(64)
+        val halfH = (fullH / 2).coerceAtLeast(64)
+
+        val egl = EglSession.create(16, 16) ?: return null
+        var progHalf = 0
+        var progMrt = 0
+        var progComp = 0
+        var progLut = 0
+        var fboHalf = 0
+        var fboFull = 0
+        var texFullColor = 0
+        var texDM = 0
+        var texHalfBokeh = 0
+        var texRawOut = 0
+        var texLumoOut = 0
+        var texWb = 0
+        var texSubjLut = 0
+        var texBgLut = 0
+        var rawBmp: Bitmap? = null
+        var lumoBmp: Bitmap? = null
+
+        return try {
+            val maxTexArr = IntArray(1)
+            GLES30.glGetIntegerv(GLES30.GL_MAX_TEXTURE_SIZE, maxTexArr, 0)
+            if (maxOf(fullW, fullH) > maxTexArr[0].coerceAtLeast(2048)) return null
+
+            val maxAttArr = IntArray(1)
+            GLES30.glGetIntegerv(GLES30.GL_MAX_COLOR_ATTACHMENTS, maxAttArr, 0)
+            val supportsMrt = maxAttArr[0] >= 2
+
+            // Upload full-res ISP image & depth/matte texture ONCE.
+            texFullColor = createRgbaBitmapTexture(sharpSource)
+            texDM = createDepthMatteTexture(invDepth, subjectMatte, dmW, dmH)
+            texHalfBokeh = createEmptyRgbaTexture(halfW, halfH)
+            fboHalf = createFbo(texHalfBokeh)
+            if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+                return null
+            }
+
+            val blurFactor = BokehRenderer.apertureToBlurFactor(fStop)
+            val sharpBand = BokehRenderer.dofDeadZoneForAperture(fStop) * 1.35f
+            val gain = BokehRenderer.cocApertureGain(fStop) * 1.10f
+            val maxRadiusHalf = (minOf(halfW, halfH) * 0.022f * blurFactor).coerceIn(2f, 26f)
+
+            // Step 3a: Half-res 36-tap Vogel optical disc bokeh in linear HDR light
+            val tHalf0 = System.nanoTime()
+            progHalf = compileProgram(VERT_SHADER, HALF_BOKEH_FRAG_SHADER) ?: return null
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboHalf)
+            GLES30.glViewport(0, 0, halfW, halfH)
+            GLES30.glUseProgram(progHalf)
+            bindQuad(progHalf)
+
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texFullColor)
+            GLES30.glUniform1i(GLES30.glGetUniformLocation(progHalf, "uColor"), 0)
+
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texDM)
+            GLES30.glUniform1i(GLES30.glGetUniformLocation(progHalf, "uDepthMatte"), 1)
+
+            GLES30.glUniform2f(GLES30.glGetUniformLocation(progHalf, "uHalfTexelSize"), 1f / halfW, 1f / halfH)
+            GLES30.glUniform1f(GLES30.glGetUniformLocation(progHalf, "uFocalDepth"), focalDepth)
+            GLES30.glUniform1f(GLES30.glGetUniformLocation(progHalf, "uSharpBand"), sharpBand)
+            GLES30.glUniform1f(GLES30.glGetUniformLocation(progHalf, "uCocGain"), gain)
+            GLES30.glUniform1f(GLES30.glGetUniformLocation(progHalf, "uMaxRadiusPx"), maxRadiusHalf)
+            GLES30.glUniform1f(GLES30.glGetUniformLocation(progHalf, "uBlurActive"), blurFactor)
+
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            GLES30.glFinish()
+            val halfMs = ((System.nanoTime() - tHalf0) / 1_000_000L).coerceAtLeast(1L)
+
+            // Step 3b: Full-res Composite + MRT Dual .cube 3D LUT pass (or 2-target fallback)
+            val tComp0 = System.nanoTime()
+            texRawOut = createEmptyRgbaTexture(fullW, fullH)
+            if (needLumo) {
+                texLumoOut = createEmptyRgbaTexture(fullW, fullH)
+                texWb = createWbGridTexture(wbGrid)
+                texSubjLut = createLut3DTexture(subjectLut!!)
+                texBgLut = createLut3DTexture(backgroundLut!!)
+            }
+
+            var usedMrt = false
+            val fbos = IntArray(1)
+            GLES30.glGenFramebuffers(1, fbos, 0)
+            fboFull = fbos[0]
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboFull)
+            GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, texRawOut, 0)
+
+            if (needLumo && supportsMrt) {
+                GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT1, GLES30.GL_TEXTURE_2D, texLumoOut, 0)
+                val drawBufs = intArrayOf(GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_COLOR_ATTACHMENT1)
+                GLES30.glDrawBuffers(2, drawBufs, 0)
+                if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) == GLES30.GL_FRAMEBUFFER_COMPLETE) {
+                    progMrt = compileProgram(VERT_SHADER, FUSED_MRT_FRAG_SHADER) ?: 0
+                    if (progMrt != 0) {
+                        usedMrt = true
+                        GLES30.glViewport(0, 0, fullW, fullH)
+                        GLES30.glUseProgram(progMrt)
+                        bindQuad(progMrt)
+
+                        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texFullColor)
+                        GLES30.glUniform1i(GLES30.glGetUniformLocation(progMrt, "uFullColor"), 0)
+
+                        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+                        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texHalfBokeh)
+                        GLES30.glUniform1i(GLES30.glGetUniformLocation(progMrt, "uHalfBokeh"), 1)
+
+                        GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+                        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texDM)
+                        GLES30.glUniform1i(GLES30.glGetUniformLocation(progMrt, "uDepthMatte"), 2)
+
+                        GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
+                        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texWb)
+                        GLES30.glUniform1i(GLES30.glGetUniformLocation(progMrt, "uWbGrid"), 3)
+
+                        GLES30.glActiveTexture(GLES30.GL_TEXTURE4)
+                        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, texSubjLut)
+                        GLES30.glUniform1i(GLES30.glGetUniformLocation(progMrt, "uSubjectLut"), 4)
+
+                        GLES30.glActiveTexture(GLES30.GL_TEXTURE5)
+                        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, texBgLut)
+                        GLES30.glUniform1i(GLES30.glGetUniformLocation(progMrt, "uBgLut"), 5)
+
+                        GLES30.glUniform1f(GLES30.glGetUniformLocation(progMrt, "uFocalDepth"), focalDepth)
+                        GLES30.glUniform1f(GLES30.glGetUniformLocation(progMrt, "uSharpBand"), sharpBand)
+                        GLES30.glUniform1f(GLES30.glGetUniformLocation(progMrt, "uCocGain"), gain)
+                        GLES30.glUniform1f(GLES30.glGetUniformLocation(progMrt, "uBlurActive"), blurFactor)
+                        GLES30.glUniform1f(GLES30.glGetUniformLocation(progMrt, "uSubjLutScale"), (subjectLut!!.size - 1f) / subjectLut.size.toFloat())
+                        GLES30.glUniform1f(GLES30.glGetUniformLocation(progMrt, "uSubjLutBias"), 0.5f / subjectLut.size.toFloat())
+                        GLES30.glUniform1f(GLES30.glGetUniformLocation(progMrt, "uBgLutScale"), (backgroundLut!!.size - 1f) / backgroundLut.size.toFloat())
+                        GLES30.glUniform1f(GLES30.glGetUniformLocation(progMrt, "uBgLutBias"), 0.5f / backgroundLut.size.toFloat())
+                        GLES30.glUniform1f(GLES30.glGetUniformLocation(progMrt, "uIntensity"), lutIntensity.coerceIn(0f, 1f))
+                        GLES30.glUniform1f(GLES30.glGetUniformLocation(progMrt, "uApplyWb"), if (applyWbCorrection) 1f else 0f)
+
+                        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+                    }
+                }
+            }
+
+            // Automatic 2-target fallback (or RAW-only single-target path) reusing identical GPU textures.
+            if (!usedMrt) {
+                GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT1, GLES30.GL_TEXTURE_2D, 0, 0)
+                GLES30.glDrawBuffers(1, intArrayOf(GLES30.GL_COLOR_ATTACHMENT0), 0)
+                if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+                    return null
+                }
+                progComp = compileProgram(VERT_SHADER, COMPOSITE_ONLY_FRAG_SHADER) ?: return null
+                GLES30.glViewport(0, 0, fullW, fullH)
+                GLES30.glUseProgram(progComp)
+                bindQuad(progComp)
+
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texFullColor)
+                GLES30.glUniform1i(GLES30.glGetUniformLocation(progComp, "uFullColor"), 0)
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texHalfBokeh)
+                GLES30.glUniform1i(GLES30.glGetUniformLocation(progComp, "uHalfBokeh"), 1)
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texDM)
+                GLES30.glUniform1i(GLES30.glGetUniformLocation(progComp, "uDepthMatte"), 2)
+                GLES30.glUniform1f(GLES30.glGetUniformLocation(progComp, "uFocalDepth"), focalDepth)
+                GLES30.glUniform1f(GLES30.glGetUniformLocation(progComp, "uSharpBand"), sharpBand)
+                GLES30.glUniform1f(GLES30.glGetUniformLocation(progComp, "uCocGain"), gain)
+                GLES30.glUniform1f(GLES30.glGetUniformLocation(progComp, "uBlurActive"), blurFactor)
+                GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+
+                if (needLumo) {
+                    // Reuse texRawOut as input for LUT pass into texLumoOut!
+                    // Bind a dedicated matte texture whose R channel holds subjectMatte (since texDM stores matte in G).
+                    val texMatteFallback = createSingleChannelFloatTexture(subjectMatte, dmW, dmH)
+                    try {
+                        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, texLumoOut, 0)
+                        progLut = compileProgram(VERT_SHADER, LUT_FRAG_SHADER) ?: return null
+                        GLES30.glUseProgram(progLut)
+                        bindQuad(progLut)
+                        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texRawOut)
+                        GLES30.glUniform1i(GLES30.glGetUniformLocation(progLut, "uTileRgb"), 0)
+                        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+                        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texMatteFallback)
+                        GLES30.glUniform1i(GLES30.glGetUniformLocation(progLut, "uMatteFull"), 1)
+                        GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+                        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texWb)
+                        GLES30.glUniform1i(GLES30.glGetUniformLocation(progLut, "uWbGrid"), 2)
+                        GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
+                        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, texSubjLut)
+                        GLES30.glUniform1i(GLES30.glGetUniformLocation(progLut, "uSubjectLut"), 3)
+                        GLES30.glActiveTexture(GLES30.GL_TEXTURE4)
+                        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, texBgLut)
+                        GLES30.glUniform1i(GLES30.glGetUniformLocation(progLut, "uBgLut"), 4)
+                        GLES30.glUniform2f(GLES30.glGetUniformLocation(progLut, "uTileOriginNorm"), 0f, 0f)
+                        GLES30.glUniform2f(GLES30.glGetUniformLocation(progLut, "uTileScaleNorm"), 1f, 1f)
+                        GLES30.glUniform1f(GLES30.glGetUniformLocation(progLut, "uSubjLutScale"), (subjectLut!!.size - 1f) / subjectLut.size.toFloat())
+                        GLES30.glUniform1f(GLES30.glGetUniformLocation(progLut, "uSubjLutBias"), 0.5f / subjectLut.size.toFloat())
+                        GLES30.glUniform1f(GLES30.glGetUniformLocation(progLut, "uBgLutScale"), (backgroundLut!!.size - 1f) / backgroundLut.size.toFloat())
+                        GLES30.glUniform1f(GLES30.glGetUniformLocation(progLut, "uBgLutBias"), 0.5f / backgroundLut.size.toFloat())
+                        GLES30.glUniform1f(GLES30.glGetUniformLocation(progLut, "uIntensity"), lutIntensity.coerceIn(0f, 1f))
+                        GLES30.glUniform1f(GLES30.glGetUniformLocation(progLut, "uHasMatte"), 1f)
+                        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+                    } finally {
+                        if (texMatteFallback != 0) runCatching { GLES30.glDeleteTextures(1, intArrayOf(texMatteFallback), 0) }
+                    }
+                }
+            }
+
+            val byteCount = byteCountLong.toInt()
+            val readBuf = ByteBuffer.allocateDirect(byteCount).order(ByteOrder.nativeOrder())
+
+            // Read back RAW (ATTACHMENT0) directly into Bitmap via copyPixelsFromBuffer (10× faster than byte loop!).
+            if (usedMrt) {
+                GLES30.glReadBuffer(GLES30.GL_COLOR_ATTACHMENT0)
+            } else {
+                GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, texRawOut, 0)
+            }
+            readBuf.clear()
+            GLES30.glReadPixels(0, 0, fullW, fullH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, readBuf)
+            if (GLES30.glGetError() != GLES30.GL_NO_ERROR) return null
+            readBuf.rewind()
+            val createdRaw = Bitmap.createBitmap(fullW, fullH, Bitmap.Config.ARGB_8888)
+            rawBmp = createdRaw
+            createdRaw.copyPixelsFromBuffer(readBuf)
+
+            if (needLumo) {
+                if (usedMrt) {
+                    GLES30.glReadBuffer(GLES30.GL_COLOR_ATTACHMENT1)
+                } else {
+                    GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, texLumoOut, 0)
+                }
+                readBuf.clear()
+                GLES30.glReadPixels(0, 0, fullW, fullH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, readBuf)
+                if (GLES30.glGetError() != GLES30.GL_NO_ERROR) {
+                    createdRaw.recycle()
+                    return null
+                }
+                readBuf.rewind()
+                val createdLumo = Bitmap.createBitmap(fullW, fullH, Bitmap.Config.ARGB_8888)
+                lumoBmp = createdLumo
+                createdLumo.copyPixelsFromBuffer(readBuf)
+            }
+
+            val compMs = ((System.nanoTime() - tComp0) / 1_000_000L).coerceAtLeast(1L)
+            val label = when {
+                usedMrt -> "GLES30-MRT"
+                needLumo -> "GLES30-2Pass"
+                else -> "GLES30-RAW"
+            }
+            FusedMrtResult(createdRaw, lumoBmp, label, halfMs, compMs)
+        } catch (_: Throwable) {
+            rawBmp?.let { if (!it.isRecycled) it.recycle() }
+            lumoBmp?.let { if (!it.isRecycled) it.recycle() }
+            null
+        } finally {
+            if (fboHalf != 0) runCatching { GLES30.glDeleteFramebuffers(1, intArrayOf(fboHalf), 0) }
+            if (fboFull != 0) runCatching { GLES30.glDeleteFramebuffers(1, intArrayOf(fboFull), 0) }
+            val allTex = intArrayOf(texFullColor, texDM, texHalfBokeh, texRawOut, texLumoOut, texWb, texSubjLut, texBgLut)
+                .filter { it != 0 }.toIntArray()
+            if (allTex.isNotEmpty()) runCatching { GLES30.glDeleteTextures(allTex.size, allTex, 0) }
+            if (progHalf != 0) runCatching { GLES30.glDeleteProgram(progHalf) }
+            if (progMrt != 0) runCatching { GLES30.glDeleteProgram(progMrt) }
+            if (progComp != 0) runCatching { GLES30.glDeleteProgram(progComp) }
+            if (progLut != 0) runCatching { GLES30.glDeleteProgram(progLut) }
+            egl.release()
+        }
+    }
 
     /**
      * Renders the occlusion-aware linear-RGB bokeh field (<= 1536px) on Adreno 619 GPU, returning

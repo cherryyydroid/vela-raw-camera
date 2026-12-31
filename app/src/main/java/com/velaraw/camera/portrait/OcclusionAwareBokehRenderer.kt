@@ -48,7 +48,11 @@ object OcclusionAwareBokehRenderer {
         (s * 255f + 0.5f).toInt().coerceIn(0, 255)
     }
 
-    /** Thin-lens signed Circle of Confusion in `[-1..+1]` (positive = foreground, negative = background). */
+    /**
+     * Thin-lens signed Circle of Confusion in `[-1..+1]` (positive = foreground, negative = background).
+     * Guarantees a wide focal-plane sharp dead-zone (`focalDepth ± sharpBand`) AND locks `CoC = 0`
+     * strictly wherever `subjectAlpha >= 0.85` so shoulders, shirt, arms, and hands NEVER soften.
+     */
     fun computeSignedCoc(
         inverseDepth: Float,
         focalDepth: Float,
@@ -57,24 +61,23 @@ object OcclusionAwareBokehRenderer {
     ): Float {
         val blurStrength = BokehRenderer.apertureToBlurFactor(fStop)
         if (blurStrength <= 0.01f) return 0f
-        val deadZone = BokehRenderer.dofDeadZoneForAperture(fStop) * 0.85f
-        val gain = BokehRenderer.cocApertureGain(fStop) * 1.15f
+        if (subjectAlpha >= 0.85f) return 0f
+        val sharpBand = BokehRenderer.dofDeadZoneForAperture(fStop) * 1.35f
+        val gain = BokehRenderer.cocApertureGain(fStop) * 1.10f
         val delta = inverseDepth - focalDepth // > 0 nearer (foreground), < 0 farther (background)
 
-        // Lock confident tapped/SAM 2.1 subject pixels strictly sharp (CoC = 0).
-        if (subjectAlpha >= 0.72f && delta <= deadZone * 1.6f) {
+        if (subjectAlpha >= 0.72f && delta <= sharpBand * 1.8f) {
             return 0f
         }
         val absD = abs(delta)
-        if (absD <= deadZone) return 0f
-        val mag = ((absD - deadZone) * gain).coerceIn(0f, 1f)
+        if (absD <= sharpBand) return 0f
+        val mag = ((absD - sharpBand) * gain).coerceIn(0f, 1f)
         val smooth = mag * mag * (3f - 2f * mag)
         return if (delta > 0f) {
-            // Foreground occluders scatter gently & organically over sharp edges.
             val fgSuppress = (1f - subjectAlpha).coerceIn(0f, 1f)
             (smooth * 0.82f * fgSuppress).coerceIn(0f, 1f)
         } else {
-            -(smooth * (1f - subjectAlpha * 0.85f)).coerceIn(0f, 1f)
+            -(smooth * (1f - subjectAlpha * 0.90f)).coerceIn(0f, 1f)
         }
     }
 

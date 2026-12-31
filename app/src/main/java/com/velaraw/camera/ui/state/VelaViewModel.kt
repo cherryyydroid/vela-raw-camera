@@ -108,10 +108,10 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
     private val _atmospherePalette = MutableStateFlow(AtmosphericPalette())
     val atmospherePalette: StateFlow<AtmosphericPalette> = _atmospherePalette.asStateFlow()
 
-    private val _depthEngineTelemetry = MutableStateFlow("Apple Depth Pro 2-S INT8 · Checking...")
+    private val _depthEngineTelemetry = MutableStateFlow("DA-V2 Small INT8 · Checking...")
     val depthEngineTelemetry: StateFlow<String> = _depthEngineTelemetry.asStateFlow()
 
-    private val _edgeSamTelemetry = MutableStateFlow("SAM 2.1 Hiera-Small · Checking...")
+    private val _edgeSamTelemetry = MutableStateFlow("ML Kit Subject Seg (Full + Multi)")
     val edgeSamTelemetry: StateFlow<String> = _edgeSamTelemetry.asStateFlow()
 
     init {
@@ -130,11 +130,6 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                 ) {
                     _depthEngineTelemetry.value = status.formatTelemetry()
                 }
-            }
-        }
-        viewModelScope.launch {
-            depthEngine.edgeSamStatus?.collect { status ->
-                _edgeSamTelemetry.value = status.formatTelemetry()
             }
         }
         viewModelScope.launch {
@@ -207,8 +202,8 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
             }
             CaptureMode.PORTRAIT_3X -> {
                 _isProDrawerOpen.value = false
-                // Default highlight on 3x (78mm) in Portrait mode
-                _focalPreset.value = FocalPreset.PORTRAIT_3X
+                // Default highlight on 2x (50mm) in Portrait mode (>2x real optical pixels vs 3x)
+                _focalPreset.value = FocalPreset.STANDARD_2X
                 _virtualAperture.value = settings.value.defaultAperture
             }
             CaptureMode.PRO -> {
@@ -427,6 +422,7 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun capturePhoto() {
         if (_isCapturing.value) return
+        val shutterElapsedMs = android.os.SystemClock.elapsedRealtime()
         val s = settings.value
         val mode = _captureMode.value
         val format = _formatMode.value
@@ -435,19 +431,20 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
         val apertureVal = _virtualAperture.value
         val targetRes = s.outputResolution
 
-        val usingRaw = cameraEngine.isUsingRawPrimary()
-        // Flat .dng saving is strictly OFF by default (only enabled when user toggles Save Flat DNG).
-        val saveFlatDng = s.saveFlatDng
+        val useSpectraPortrait = isPortrait && !s.proRawBurstMode
+        val usingRaw = !useSpectraPortrait && cameraEngine.isUsingRawPrimary()
+        // Flat .dng saving is strictly OFF by default (only enabled when user toggles Save Flat DNG + Pro RAW Burst).
+        val saveFlatDng = s.saveFlatDng && !useSpectraPortrait
         val wantNeutral = true
 
-        // Lean 6-frame HDR+ Bayer burst: 5 normal subject-metered RAW + 1 short (-1.5 EV highlight protection).
+        // Default Spectra ISP Portrait = single ~0.4s shot. Pro RAW Burst = 6-frame HDR+ Bayer burst.
         val useHdrBurst = usingRaw && (isPortrait || s.multiFrameDetailMerge || targetRes != com.velaraw.camera.data.OutputResolution.NATIVE_16MP)
         val hdrShortFrames = if (useHdrBurst) 1 else 0
         val burstCount = when {
+            useSpectraPortrait -> 1
             useHdrBurst -> 6
             usingRaw -> 1
-            isPortrait && cameraEngine.isPortraitNative64MpAvailable() -> 1
-            isPortrait -> 4
+            isPortrait -> 1
             s.multiFrameDetailMerge -> 4
             else -> 1
         }
@@ -487,6 +484,54 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
+                // 1. DEFAULT 2-3s SPECTRA HARDWARE ISP PORTRAIT PATH!
+                if (useSpectraPortrait && output.jpegFrames.isNotEmpty()) {
+                    withContext(Dispatchers.IO) { spoolDir.deleteRecursively() }
+                    val mappedTap = lastTapFocusNorm?.let { (tx, ty) ->
+                        FocusCoordinateMapper.previewTapToEdgeSamUpright(
+                            tapNormX = tx,
+                            tapNormY = ty,
+                            previewZoom = lastTapFocusPreviewZoom,
+                            targetCropMultiplier = activePreset.multiplier,
+                            surfaceRotation = output.surfaceRotation
+                        )
+                    }
+                    val srcMp = output.jpegSize?.let {
+                        String.format(java.util.Locale.US, "Spectra ISP %.0fMP (%dx%d)", (it.width.toLong() * it.height.toLong()) / 1_000_000.0, it.width, it.height)
+                    } ?: "Spectra ISP 16MP"
+                    jobManager.enqueueSpectraPortraitJob(
+                        baseName = baseName,
+                        jpegBytes = output.jpegFrames.first(),
+                        depthQualityMode = s.depthQualityMode,
+                        formatMode = format,
+                        saveFlatDng = s.saveFlatDng,
+                        subjectLutPath = s.lumoSubjectLutPath,
+                        subjectLutName = s.lumoSubjectLutName,
+                        backgroundLutPath = s.lumoBackgroundLutPath,
+                        backgroundLutName = s.lumoBackgroundLutName,
+                        lutIntensity = s.lumoLutIntensity,
+                        iso = output.appliedIso,
+                        exposureTimeNs = output.appliedExposureNs,
+                        aperture = apertureVal,
+                        focalPreset = activePreset,
+                        alreadyAppliedZoom = output.appliedZoomRatio,
+                        captureRotationDegrees = output.captureRotationDegrees,
+                        deviceOrientationDegrees = output.deviceOrientationDegrees,
+                        surfaceRotation = output.surfaceRotation,
+                        orientationSourceLabel = output.orientationSourceLabel,
+                        orientationFlatFallback = output.orientationFlatFallback,
+                        tapFocusNorm = mappedTap,
+                        edgeRefinementStrength = s.edgeRefinementStrength,
+                        saveDepthMap = s.saveDepthMap,
+                        companionFormat = s.companionFormat,
+                        captureWallMs = output.captureWallMs,
+                        shutterElapsedMs = shutterElapsedMs,
+                        jpegSourceSizeLabel = srcMp
+                    )
+                    _lastCaptureToast.value = "Processing ${activePreset.label} portrait..."
+                    return@launch
+                }
+
                 var dngSaved = saveFlatDng && output.dngSaved && output.dngUri != null
                 var savedDngUri: Uri? = output.dngUri.takeIf { dngSaved }
                 var dngSaveError: String? = if (saveFlatDng) output.dngSaveError else null
@@ -520,7 +565,7 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                     rawSaveMs = ((System.nanoTime() - tRaw0) / 1_000_000L).coerceAtLeast(1L)
                 }
 
-                // 2. Primary Sabre-style Deep HDR+ Bayer MFSR + EdgeSAM + LUMO path!
+                // 2. Pro RAW Burst (Slow) Sabre-style HDR+ Bayer MFSR path!
                 if (output.rawFrameFiles.isNotEmpty() && output.rawMetadata != null) {
                     val mappedTap = lastTapFocusNorm?.let { (tx, ty) ->
                         FocusCoordinateMapper.previewTapToEdgeSamUpright(
@@ -565,7 +610,8 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                         saveDepthMap = s.saveDepthMap,
                         companionFormat = s.companionFormat,
                         captureWallMs = output.captureWallMs,
-                        rawSaveMs = rawSaveMs
+                        rawSaveMs = rawSaveMs,
+                        shutterElapsedMs = shutterElapsedMs
                     )
                     val modeTag = if (isPortrait) "RAW + LUMO ${targetRes.shortLabel}" else targetRes.shortLabel
                     _lastCaptureToast.value = if (saveFlatDng && !dngSaved) {
@@ -803,7 +849,8 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
             showZebra = s.showHighlightZebra,
             showFocusPeaking = s.showFocusPeaking,
             captureMode = _captureMode.value,
-            outputResolution = s.outputResolution
+            outputResolution = s.outputResolution,
+            proRawBurstMode = s.proRawBurstMode
         )
     }
 

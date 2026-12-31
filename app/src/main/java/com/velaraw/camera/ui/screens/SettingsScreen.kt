@@ -72,8 +72,8 @@ fun SettingsScreen(
     onUpdateClearChem: ((ClearChemConfig) -> ClearChemConfig) -> Unit,
     onResetClearChem: () -> Unit,
     modifier: Modifier = Modifier,
-    depthEngineStatus: String = "Apple Depth Pro 2-S INT8 · Checking...",
-    edgeSamStatus: String = "SAM 2.1 Hiera-Small · Checking...",
+    depthEngineStatus: String = "DA-V2 Small INT8 · Checking...",
+    edgeSamStatus: String = "ML Kit Subject Seg (Full + Multi)",
     gravityOrientationStatus: String = "TYPE_GRAVITY",
     onOpenDiagnosticLab: (() -> Unit)? = null,
     onImportSubjectLut: (() -> Unit)? = null,
@@ -145,27 +145,36 @@ fun SettingsScreen(
             // ------------------------------------------------------------------
             SettingsSectionHeader("CAMERA & RAW ENGINE")
             SettingsCard {
-                SettingsPillSelectorRow(
+                SettingsToggleRow(
                     icon = VelaIcons.RawSensor,
-                    iconBg = Color(0xFF0A84FF),
-                    title = "Output Resolution (Bayer MFSR)",
-                    subtitle = "16MP native RAW burst merged via Deep HDR+ Bayer drizzle before crop",
-                    options = OutputResolution.entries.map { it.shortLabel },
-                    selectedIndex = OutputResolution.entries.indexOf(settings.outputResolution),
-                    onSelect = { idx ->
-                        onUpdateSettings { s -> s.copy(outputResolution = OutputResolution.entries[idx]) }
-                    }
+                    iconBg = Color(0xFFFF453A),
+                    title = "Pro RAW Burst (Slow)",
+                    subtitle = "Off by default — uses instant Spectra Hardware ISP (2–3s). On: 6-frame software RAW MFSR",
+                    checked = settings.proRawBurstMode,
+                    onCheckedChange = { onUpdateSettings { s -> s.copy(proRawBurstMode = it) } }
                 )
                 SettingsDivider()
                 SettingsPillSelectorRow(
                     icon = VelaIcons.Aperture,
                     iconBg = Color(0xFF5E5CE6),
                     title = "Depth Quality Mode",
-                    subtitle = "Apple Depth Pro 1536px q4f16 (max precision) or Fast DA-V2 fallback",
+                    subtitle = "DA-V2 Small INT8 (2–3s default) or Apple Metric Depth 288×384 (~4–5s)",
                     options = com.velaraw.camera.data.DepthQualityMode.entries.map { it.shortLabel },
                     selectedIndex = com.velaraw.camera.data.DepthQualityMode.entries.indexOf(settings.depthQualityMode),
                     onSelect = { idx ->
                         onUpdateSettings { s -> s.copy(depthQualityMode = com.velaraw.camera.data.DepthQualityMode.entries[idx]) }
+                    }
+                )
+                SettingsDivider()
+                SettingsPillSelectorRow(
+                    icon = VelaIcons.RawSensor,
+                    iconBg = Color(0xFF0A84FF),
+                    title = "Output Resolution (Pro RAW Burst)",
+                    subtitle = "16MP native RAW burst merged via HDR+ Bayer MFSR when Pro RAW Burst is ON",
+                    options = OutputResolution.entries.map { it.shortLabel },
+                    selectedIndex = OutputResolution.entries.indexOf(settings.outputResolution),
+                    onSelect = { idx ->
+                        onUpdateSettings { s -> s.copy(outputResolution = OutputResolution.entries[idx]) }
                     }
                 )
                 SettingsDivider()
@@ -182,7 +191,7 @@ fun SettingsScreen(
                     icon = VelaIcons.Aperture,
                     iconBg = Color(0xFF34C759),
                     title = "Save Flat DNG",
-                    subtitle = "Off by default — saves dual finished 24MP RAW + LUMO JPEGs without DNG overhead",
+                    subtitle = "Off by default — saves dual finished RAW + LUMO JPEGs without DNG overhead",
                     checked = settings.saveFlatDng,
                     onCheckedChange = { onUpdateSettings { s -> s.copy(saveFlatDng = it) } }
                 )
@@ -191,7 +200,7 @@ fun SettingsScreen(
                     icon = VelaIcons.SparkGlass,
                     iconBg = Color(0xFF5856D6),
                     title = "Multi-Frame Detail Merge",
-                    subtitle = "8–10 normal + 2 short (-1.5 EV) RAW burst with PSF deconvolution & chroma denoise",
+                    subtitle = "Pro RAW Burst: 5 normal + 1 short (-1.5 EV) RAW with PSF & chroma denoise",
                     checked = settings.multiFrameDetailMerge,
                     onCheckedChange = { onUpdateSettings { s -> s.copy(multiFrameDetailMerge = it) } }
                 )
@@ -224,7 +233,7 @@ fun SettingsScreen(
                     icon = VelaIcons.RawSensor,
                     iconBg = Color(0xFF64748B),
                     title = "Portrait & Companion Format",
-                    subtitle = "High-bitrate sRGB JPEG (Q98) carries EXIF; PNG is lossless",
+                    subtitle = "High-bitrate sRGB JPEG (Q95) carries EXIF; PNG is lossless",
                     options = CompanionFormat.entries.map { it.label },
                     selectedIndex = CompanionFormat.entries.indexOf(settings.companionFormat),
                     onSelect = { idx ->
@@ -374,7 +383,7 @@ fun SettingsScreen(
                     DiagnosticLine("Portrait Stream", diagnostics.portraitStreamClassLabel)
                     DiagnosticLine("Gravity Sensor", gravityOrientationStatus)
                     DiagnosticLine("Depth Engine", depthEngineStatus)
-                    DiagnosticLine("SAM 2.1 Engine", edgeSamStatus)
+                    DiagnosticLine("Mask Engine", edgeSamStatus)
                     if (onOpenDiagnosticLab != null) {
                         Spacer(modifier = Modifier.height(6.dp))
                         LiquidGlassCapsule(
