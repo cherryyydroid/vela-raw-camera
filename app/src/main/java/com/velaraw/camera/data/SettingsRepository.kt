@@ -65,6 +65,7 @@ class SettingsRepository(context: Context) {
             lumoBackgroundLutPath = prefs.getString(KEY_BG_LUT_PATH, null)?.takeIf { it.isNotBlank() },
             lumoBackgroundLutName = prefs.getString(KEY_BG_LUT_NAME, "Hasselblad Background (Built-in)") ?: "Hasselblad Background (Built-in)",
             lumoLutIntensity = prefs.getFloat(KEY_LUT_INTENSITY, 1.0f).coerceIn(0f, 1f),
+            portraitSessionLimit = prefs.getInt(KEY_PORTRAIT_SESSION_LIMIT, 60).let { if (it in listOf(30, 60, 100)) it else 60 },
             clearChem = clearChem
         )
     }
@@ -107,6 +108,7 @@ class SettingsRepository(context: Context) {
             putString(KEY_BG_LUT_PATH, s.lumoBackgroundLutPath)
             putString(KEY_BG_LUT_NAME, s.lumoBackgroundLutName)
             putFloat(KEY_LUT_INTENSITY, s.lumoLutIntensity.coerceIn(0f, 1f))
+            putInt(KEY_PORTRAIT_SESSION_LIMIT, s.portraitSessionLimit)
 
             putFloat(KEY_BLUR, s.clearChem.blurIntensity)
             putFloat(KEY_TINT, s.clearChem.surfaceTint)
@@ -144,6 +146,7 @@ class SettingsRepository(context: Context) {
         private const val KEY_BG_LUT_PATH = "lumo_bg_lut_path"
         private const val KEY_BG_LUT_NAME = "lumo_bg_lut_name"
         private const val KEY_LUT_INTENSITY = "lumo_lut_intensity"
+        private const val KEY_PORTRAIT_SESSION_LIMIT = "portrait_session_limit"
 
         private const val KEY_BLUR = "cc_blur"
         private const val KEY_TINT = "cc_tint"

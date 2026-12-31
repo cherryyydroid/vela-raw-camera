@@ -70,7 +70,10 @@ class PortraitDepthEngine(private val context: Context? = null) {
         val sam2MaskCoveragePct: Float = 0f,
         val fallbackErrorNote: String? = null,
         val parallelAiWallMs: Long = 0L,
-        val maskEngineName: String = "ML Kit Subject Seg"
+        val maskEngineName: String = "ML Kit Subject Seg",
+        val subjectIds: ByteArray? = null,
+        val selectedSubjectId: Int = -1,
+        val subjectCount: Int = 0
     ) {
         fun toGrayscaleBitmap(): Bitmap {
             val useMap = if (cocMap.size == width * height) cocMap else null
@@ -110,7 +113,10 @@ class PortraitDepthEngine(private val context: Context? = null) {
         val peakMemoryReport: String,
         val depthPro2FocalPx: Float,
         val maskCoveragePct: Float,
-        val fallbackErrorNote: String?
+        val fallbackErrorNote: String?,
+        val subjectIds: ByteArray?,
+        val selectedSubjectId: Int,
+        val subjectCount: Int
     )
 
     private data class MlKitRawOutput(
@@ -314,7 +320,10 @@ class PortraitDepthEngine(private val context: Context? = null) {
                 peakMemoryReport = depthOut.peakMemoryReport,
                 depthPro2FocalPx = depthOut.focalPx,
                 maskCoveragePct = covPct,
-                fallbackErrorNote = fallbackNotes.takeIf { it.isNotEmpty() }?.joinToString("; ")
+                fallbackErrorNote = fallbackNotes.takeIf { it.isNotEmpty() }?.joinToString("; "),
+                subjectIds = selection.subjectIds.takeIf { it.size == w * h },
+                selectedSubjectId = selection.selectedSubjectId,
+                subjectCount = selection.subjectCount
             )
 
             if (cacheKey != null) {

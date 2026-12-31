@@ -39,7 +39,7 @@ object PortraitDiagnosticLab {
         ALPHA_MATTE("Alpha Matte", "RGB-guided hair/shoulder alpha matte"),
         FOCAL_PLANE("Focal Plane", "Green band marks sharp z_focus ± sharpBand"),
         COC_MAP("CoC Map", "Continuous physical Circle-of-Confusion heatmap"),
-        FINAL_BOKEH("Final Bokeh", "Half-res Vogel optical bokeh + MRT Dual LUT")
+        FINAL_BOKEH("Final Bokeh", "Mipmapped creamy GLES 3.0 bokeh + MRT Dual LUT")
     }
 
     /**

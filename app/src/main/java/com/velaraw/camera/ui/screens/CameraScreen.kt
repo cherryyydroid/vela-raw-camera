@@ -512,6 +512,43 @@ fun CameraScreen(
                 )
             }
 
+            // Quick "Edit Blur" floating pill right after shooting a portrait
+            AnimatedVisibility(
+                visible = !isProDrawerOpen && (lastPhoto?.isPortrait == true || lastPhoto?.editSessionId != null),
+                enter = fadeIn(spring(stiffness = Spring.StiffnessMedium)),
+                exit = fadeOut(spring(stiffness = Spring.StiffnessMedium))
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp),
+                    horizontalArrangement = Arrangement.Start
+                ) {
+                    LiquidGlassCapsule(
+                        darkChrome = true,
+                        accentTint = Color(0xFF1F3B5E).copy(alpha = 0.72f),
+                        modifier = Modifier.springPressClickable(pressedScale = 0.93f) {
+                            lastPhoto?.let { viewModel.openPortraitEditorForPhoto(it) }
+                        }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Image(
+                                imageVector = VelaIcons.Aperture,
+                                contentDescription = "Edit blur",
+                                colorFilter = ColorFilter.tint(Color(0xFFF6D365)),
+                                modifier = Modifier.size(13.dp)
+                            )
+                            BasicText(
+                                text = "Edit Blur",
+                                style = typo.microTelemetry.copy(color = Color.White)
+                            )
+                        }
+                    }
+                }
+            }
+
             // Main Capture Row (Thumbnail | Shutter | Pro Toggle)
             MainCaptureRow(
                 lastPhoto = lastPhoto,

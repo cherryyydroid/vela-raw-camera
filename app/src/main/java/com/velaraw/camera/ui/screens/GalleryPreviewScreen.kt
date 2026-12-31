@@ -27,7 +27,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -40,24 +39,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
-import androidx.compose.ui.graphics.asComposeRenderEffect
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import coil.compose.AsyncImage
-import com.velaraw.camera.VelaRawApp
-import com.velaraw.camera.data.ApertureStops
 import com.velaraw.camera.data.CaptureJobState
 import com.velaraw.camera.data.CapturedPhoto
 import com.velaraw.camera.data.ShutterStops
-import com.velaraw.camera.portrait.BokehRenderer
 import com.velaraw.camera.ui.glass.DynamicAtmosphereBackground
-import com.velaraw.camera.ui.glass.GlassSlider
 import com.velaraw.camera.ui.glass.LiquidGlassCapsule
 import com.velaraw.camera.ui.glass.LiquidGlassSurface
 import com.velaraw.camera.ui.glass.springPressClickable
@@ -83,11 +75,11 @@ fun GalleryPreviewScreen(
     onDelete: (CapturedPhoto) -> Unit,
     modifier: Modifier = Modifier,
     onRetryJob: ((String) -> Unit)? = null,
-    onOpenDiagnosticLab: (() -> Unit)? = null
+    onOpenDiagnosticLab: (() -> Unit)? = null,
+    onOpenPortraitEditor: ((CapturedPhoto) -> Unit)? = null,
+    onImportToEditor: (() -> Unit)? = null
 ) {
-    val context = LocalContext.current
     val view = LocalView.current
-    val mediaRepo = remember { (context.applicationContext as VelaRawApp).mediaStoreRepository }
     val colors = LocalVelaColors.current
     val typo = LocalVelaType.current
     val clearChem = LocalClearChem.current
@@ -106,38 +98,6 @@ fun GalleryPreviewScreen(
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var zoomScale by remember { mutableFloatStateOf(1f) }
     val dismissOffsetY = remember { Animatable(0f) }
-
-    // Interactive AGSL aperture & manual focus-plane preview when saved depth map & unblurred frame exist.
-    var flatBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var depthBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var liveAperture by remember { mutableFloatStateOf(2.4f) }
-    var liveFocusPlane by remember { mutableFloatStateOf(0.94f) }
-    var useLiveBokehPreview by remember { mutableStateOf(false) }
-
-    LaunchedEffect(photo.id, photo.unblurredUri, photo.depthUri) {
-        if (photo.unblurredUri != null && photo.depthUri != null) {
-            flatBitmap = mediaRepo.loadSampledBitmap(photo.unblurredUri, maxEdge = 1024)
-            depthBitmap = mediaRepo.loadSampledBitmap(photo.depthUri, maxEdge = 512)
-        } else {
-            flatBitmap = null
-            depthBitmap = null
-            useLiveBokehPreview = false
-        }
-    }
-
-    val liveEffect = remember(depthBitmap, liveAperture, liveFocusPlane, flatBitmap, useLiveBokehPreview) {
-        if (useLiveBokehPreview && flatBitmap != null && depthBitmap != null) {
-            BokehRenderer.createPreviewRenderEffect(
-                depthBitmap = depthBitmap!!,
-                width = flatBitmap!!.width,
-                height = flatBitmap!!.height,
-                fStop = liveAperture,
-                focalDepthOverride = liveFocusPlane
-            )
-        } else {
-            null
-        }
-    }
 
     Box(modifier = modifier.fillMaxSize()) {
         // Layer 1 + 2: Living blurred photo atmospheric backdrop
@@ -197,41 +157,24 @@ fun GalleryPreviewScreen(
                             }
                         }
                 ) {
-                    if (useLiveBokehPreview && flatBitmap != null && !flatBitmap!!.isRecycled) {
-                        val imgBmp = remember(flatBitmap) { flatBitmap!!.asImageBitmap() }
-                        Image(
-                            bitmap = imgBmp,
-                            contentDescription = "Interactive bokeh preview",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .clip(cardShape)
-                                .graphicsLayer {
-                                    scaleX = zoomScale
-                                    scaleY = zoomScale
-                                    renderEffect = liveEffect?.asComposeRenderEffect()
-                                }
-                        )
-                    } else {
-                        val displayUri = when {
-                            showUnblurred && photo.unblurredUri != null -> photo.unblurredUri
-                            hasRawLumoPair && showRawVariant -> photo.rawPortraitUri!!
-                            hasRawLumoPair -> photo.lumoUri!!
-                            else -> photo.previewUri
-                        }
-                        AsyncImage(
-                            model = displayUri,
-                            contentDescription = photo.displayName,
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .clip(cardShape)
-                                .graphicsLayer {
-                                    scaleX = zoomScale
-                                    scaleY = zoomScale
-                                }
-                        )
+                    val displayUri = when {
+                        showUnblurred && photo.unblurredUri != null -> photo.unblurredUri
+                        hasRawLumoPair && showRawVariant -> photo.rawPortraitUri!!
+                        hasRawLumoPair -> photo.lumoUri!!
+                        else -> photo.previewUri
                     }
+                    AsyncImage(
+                        model = displayUri,
+                        contentDescription = photo.displayName,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(cardShape)
+                            .graphicsLayer {
+                                scaleX = zoomScale
+                                scaleY = zoomScale
+                            }
+                    )
                 }
             }
 
@@ -286,7 +229,6 @@ fun GalleryPreviewScreen(
                                 active = showRawVariant,
                                 accentTint = if (showRawVariant) Color(0xFF1E3A5F) else null,
                                 modifier = Modifier.springPressClickable(pressedScale = 0.94f) {
-                                    useLiveBokehPreview = false
                                     showUnblurred = false
                                     showRawVariant = true
                                 }
@@ -304,7 +246,6 @@ fun GalleryPreviewScreen(
                                 active = !showRawVariant,
                                 accentTint = if (!showRawVariant) Color(0xFF7A5612) else null,
                                 modifier = Modifier.springPressClickable(pressedScale = 0.94f) {
-                                    useLiveBokehPreview = false
                                     showUnblurred = false
                                     showRawVariant = false
                                 }
@@ -335,7 +276,7 @@ fun GalleryPreviewScreen(
                                     photo.rawPortraitUri != null -> append("RAW PORTRAIT")
                                     else -> append(photo.resolutionClass?.badge ?: if (!photo.mimeType.contains("dng")) "NEUTRAL" else "DNG")
                                 }
-                                if (photo.isPortrait) append(" · 3x")
+                                if (photo.isPortrait) append(" · Portrait")
                             }.ifEmpty { "RAW + LUMO" }
                         }
                         BasicText(
@@ -354,7 +295,6 @@ fun GalleryPreviewScreen(
                             modifier = Modifier
                                 .size(44.dp)
                                 .springPressClickable(pressedScale = 0.90f) {
-                                    useLiveBokehPreview = false
                                     showUnblurred = !showUnblurred
                                 },
                             shape = CircleShape,
@@ -440,60 +380,57 @@ fun GalleryPreviewScreen(
                     }
                 }
 
-                if (flatBitmap != null && depthBitmap != null) {
-                    LiquidGlassSurface(
-                        shape = RoundedCornerShape(20.dp),
-                        darkChrome = colors.isDark,
-                        modifier = Modifier.fillMaxWidth()
+                if (onOpenPortraitEditor != null || onImportToEditor != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
+                        if (onOpenPortraitEditor != null) {
+                            LiquidGlassCapsule(
+                                darkChrome = true,
+                                accentTint = Color(0xFF1F3B5E),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(44.dp)
+                                    .springPressClickable(pressedScale = 0.95f) {
+                                        onOpenPortraitEditor(photo)
+                                    }
                             ) {
-                                BasicText(
-                                    text = if (useLiveBokehPreview) "LIVE AGSL APERTURE" else "REFOCUS PREVIEW",
-                                    style = typo.microTelemetry.copy(color = colors.secondaryText)
-                                )
-                                BasicText(
-                                    text = ApertureStops.format(liveAperture),
-                                    style = typo.microTelemetry.copy(color = colors.primaryText)
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxSize(),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Image(
+                                        imageVector = VelaIcons.Aperture,
+                                        contentDescription = "Edit portrait blur",
+                                        colorFilter = ColorFilter.tint(Color(0xFFF6D365)),
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    BasicText(
+                                        text = "  Edit Blur",
+                                        style = typo.capsuleLabel.copy(color = Color.White)
+                                    )
+                                }
                             }
-                            GlassSlider(
-                                value = liveAperture,
-                                onValueChange = {
-                                    useLiveBokehPreview = true
-                                    liveAperture = it
-                                },
-                                valueRange = 1.4f..16f,
-                                thumbSize = 18.dp
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
+                        }
+                        if (onImportToEditor != null) {
+                            LiquidGlassCapsule(
+                                darkChrome = colors.isDark,
+                                modifier = Modifier
+                                    .height(44.dp)
+                                    .springPressClickable(pressedScale = 0.94f, onClick = onImportToEditor)
                             ) {
-                                BasicText(
-                                    text = "FOCUS PLANE",
-                                    style = typo.microTelemetry.copy(color = colors.secondaryText)
-                                )
-                                BasicText(
-                                    text = String.format(java.util.Locale.US, "%.2f", liveFocusPlane),
-                                    style = typo.microTelemetry.copy(color = colors.primaryText)
-                                )
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 16.dp).height(44.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    BasicText(
+                                        text = "Import",
+                                        style = typo.capsuleLabel.copy(color = colors.primaryText)
+                                    )
+                                }
                             }
-                            GlassSlider(
-                                value = liveFocusPlane,
-                                onValueChange = {
-                                    useLiveBokehPreview = true
-                                    liveFocusPlane = it
-                                },
-                                valueRange = 0.08f..0.98f,
-                                thumbSize = 16.dp
-                            )
                         }
                     }
                 }

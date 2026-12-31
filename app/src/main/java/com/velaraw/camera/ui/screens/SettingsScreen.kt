@@ -78,7 +78,9 @@ fun SettingsScreen(
     onOpenDiagnosticLab: (() -> Unit)? = null,
     onImportSubjectLut: (() -> Unit)? = null,
     onImportBackgroundLut: (() -> Unit)? = null,
-    onResetLumoLuts: (() -> Unit)? = null
+    onResetLumoLuts: (() -> Unit)? = null,
+    portraitEditStorageBytes: Long = 0L,
+    onClearPortraitEditData: (() -> Unit)? = null
 ) {
     val colors = LocalVelaColors.current
     val typo = LocalVelaType.current
@@ -444,10 +446,46 @@ fun SettingsScreen(
                     icon = VelaIcons.RawSensor,
                     iconBg = Color(0xFF0A84FF),
                     title = "Save Depth Map",
-                    subtitle = "Write continuous grayscale depth PNG enabling live AGSL refocus",
+                    subtitle = "Also write grayscale depth PNG to DCIM/VelaRaw",
                     checked = settings.saveDepthMap,
                     onCheckedChange = { onUpdateSettings { s -> s.copy(saveDepthMap = it) } }
                 )
+                SettingsDivider()
+                val limitOptions = listOf(30, 60, 100)
+                val limitIdx = limitOptions.indexOf(settings.portraitSessionLimit).coerceAtLeast(1)
+                SettingsPillSelectorRow(
+                    icon = VelaIcons.RawSensor,
+                    iconBg = Color(0xFF5AC8FA),
+                    title = "Editable Portrait History Cap",
+                    subtitle = "Automatically prune oldest non-destructive edit sessions",
+                    options = limitOptions.map { "$it" },
+                    selectedIndex = limitIdx,
+                    onSelect = { idx ->
+                        onUpdateSettings { s -> s.copy(portraitSessionLimit = limitOptions[idx]) }
+                    }
+                )
+                if (onClearPortraitEditData != null) {
+                    SettingsDivider()
+                    val mbLabel = String.format(java.util.Locale.US, "%.1f MB", portraitEditStorageBytes / (1024.0 * 1024.0))
+                    Box(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                        contentAlignment = Alignment.CenterEnd
+                    ) {
+                        LiquidGlassCapsule(
+                            darkChrome = colors.isDark,
+                            accentTint = if (portraitEditStorageBytes > 0L) Color(0xFF7A2220) else null,
+                            modifier = Modifier.springPressClickable(pressedScale = 0.94f, onClick = onClearPortraitEditData)
+                        ) {
+                            BasicText(
+                                text = "Clear Portrait Edit Data ($mbLabel)",
+                                style = typo.microTelemetry.copy(
+                                    color = if (portraitEditStorageBytes > 0L) Color.White else colors.primaryText
+                                ),
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+                }
             }
 
             // ------------------------------------------------------------------

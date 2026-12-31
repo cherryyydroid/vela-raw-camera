@@ -132,6 +132,7 @@ data class VelaSettings(
     val lumoBackgroundLutPath: String? = null,
     val lumoBackgroundLutName: String = "Hasselblad Background (Built-in)",
     val lumoLutIntensity: Float = 1.0f,
+    val portraitSessionLimit: Int = 60,
     val clearChem: ClearChemConfig = ClearChemConfig()
 )
 
@@ -308,7 +309,8 @@ data class CapturedPhoto(
     val resolutionClass: ResolutionClass? = null,
     val sourceResolutionLabel: String? = null,
     val failureReason: String? = null,
-    val stageTimings: RenderStageTimings? = null
+    val stageTimings: RenderStageTimings? = null,
+    val editSessionId: String? = null
 )
 
 /**

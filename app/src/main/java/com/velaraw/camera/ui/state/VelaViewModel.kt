@@ -31,6 +31,8 @@ import com.velaraw.camera.data.ManualControlsState
 import com.velaraw.camera.data.ResolutionClass
 import com.velaraw.camera.data.SensorDiagnostics
 import com.velaraw.camera.data.VelaSettings
+import com.velaraw.camera.editor.PortraitSessionImporter
+import com.velaraw.camera.editor.PortraitSessionStore
 import com.velaraw.camera.pipeline.PortraitJobManager
 import java.io.File
 import kotlinx.coroutines.Dispatchers
@@ -44,6 +46,7 @@ import kotlinx.coroutines.withContext
 enum class AppScreen {
     CAMERA,
     GALLERY,
+    PORTRAIT_EDITOR,
     SETTINGS,
     DIAGNOSTIC_LAB
 }
@@ -68,6 +71,18 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _currentScreen = MutableStateFlow(AppScreen.CAMERA)
     val currentScreen: StateFlow<AppScreen> = _currentScreen.asStateFlow()
+
+    private val _activeEditSessionId = MutableStateFlow<String?>(null)
+    val activeEditSessionId: StateFlow<String?> = _activeEditSessionId.asStateFlow()
+
+    private val _editSessions = MutableStateFlow<List<PortraitSessionStore.PortraitEditState>>(emptyList())
+    val editSessions: StateFlow<List<PortraitSessionStore.PortraitEditState>> = _editSessions.asStateFlow()
+
+    private val _portraitEditStorageBytes = MutableStateFlow(0L)
+    val portraitEditStorageBytes: StateFlow<Long> = _portraitEditStorageBytes.asStateFlow()
+
+    private val _isImportingPortrait = MutableStateFlow(false)
+    val isImportingPortrait: StateFlow<Boolean> = _isImportingPortrait.asStateFlow()
 
     private val _captureMode = MutableStateFlow(CaptureMode.PHOTO)
     val captureMode: StateFlow<CaptureMode> = _captureMode.asStateFlow()
@@ -192,6 +207,9 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun navigateTo(screen: AppScreen) {
         _currentScreen.value = screen
+        if (screen == AppScreen.SETTINGS || screen == AppScreen.PORTRAIT_EDITOR) {
+            refreshPortraitSessions()
+        }
     }
 
     fun selectCaptureMode(mode: CaptureMode) {
@@ -526,7 +544,8 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                         companionFormat = s.companionFormat,
                         captureWallMs = output.captureWallMs,
                         shutterElapsedMs = shutterElapsedMs,
-                        jpegSourceSizeLabel = srcMp
+                        jpegSourceSizeLabel = srcMp,
+                        portraitSessionLimit = s.portraitSessionLimit
                     )
                     _lastCaptureToast.value = "Processing ${activePreset.label} portrait..."
                     return@launch
@@ -791,6 +810,90 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
         runCatching { context.startActivity(chooser) }.onFailure {
             Toast.makeText(context, "No gallery app found", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    fun openPortraitEditor(sessionId: String? = null) {
+        _activeEditSessionId.value = sessionId
+        refreshPortraitSessions()
+        _currentScreen.value = AppScreen.PORTRAIT_EDITOR
+    }
+
+    fun openPortraitEditorForPhoto(photo: CapturedPhoto) {
+        viewModelScope.launch {
+            val directId = photo.editSessionId
+            val resolvedId = when {
+                !directId.isNullOrBlank() && PortraitSessionStore.baseImageFile(app, directId).exists() -> directId
+                else -> {
+                    val uriMatch = (photo.lumoUri ?: photo.rawPortraitUri ?: photo.previewUri).toString()
+                    PortraitSessionStore.findSessionIdByLatestUri(app, uriMatch)
+                }
+            }
+            if (resolvedId != null) {
+                openPortraitEditor(resolvedId)
+            } else {
+                // Smooth fallback: run ~1s parallel AI import on the selected photo!
+                importGalleryPhotoToEditor(app, photo.rawPortraitUri ?: photo.unblurredUri ?: photo.previewUri)
+            }
+        }
+    }
+
+    fun refreshPortraitSessions() {
+        viewModelScope.launch {
+            _editSessions.value = PortraitSessionStore.listSessions(app)
+            _portraitEditStorageBytes.value = PortraitSessionStore.getTotalStorageBytes(app)
+        }
+    }
+
+    fun importGalleryPhotoToEditor(context: Context, uri: Uri) {
+        if (_isImportingPortrait.value) return
+        _isImportingPortrait.value = true
+        _currentScreen.value = AppScreen.PORTRAIT_EDITOR
+        viewModelScope.launch {
+            try {
+                val s = settings.value
+                val newSessionId = PortraitSessionImporter.importFromUri(
+                    context = context.applicationContext,
+                    uri = uri,
+                    depthEngine = depthEngine,
+                    defaultAperture = s.defaultAperture,
+                    edgeRefinementStrength = s.edgeRefinementStrength,
+                    depthQualityMode = s.depthQualityMode,
+                    lutIntensity = s.lumoLutIntensity,
+                    maxSessionsCap = s.portraitSessionLimit
+                )
+                refreshPortraitSessions()
+                if (newSessionId != null) {
+                    _activeEditSessionId.value = newSessionId
+                } else {
+                    Toast.makeText(context, "Unable to import photo for portrait editing", Toast.LENGTH_SHORT).show()
+                }
+            } catch (t: Throwable) {
+                Toast.makeText(context, "Import failed: ${t.message?.take(48) ?: t.javaClass.simpleName}", Toast.LENGTH_SHORT).show()
+            } finally {
+                _isImportingPortrait.value = false
+            }
+        }
+    }
+
+    fun clearPortraitEditData() {
+        viewModelScope.launch {
+            val freed = PortraitSessionStore.clearAllSessions(app)
+            _editSessions.value = emptyList()
+            _activeEditSessionId.value = null
+            _portraitEditStorageBytes.value = 0L
+            val mb = String.format(java.util.Locale.US, "%.1f MB", freed / (1024.0 * 1024.0))
+            Toast.makeText(app, "Cleared portrait edit cache ($mb freed)", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun loadDualLutsCached() = jobManager.loadDualLutsCached(
+        settings.value.lumoSubjectLutPath,
+        settings.value.lumoBackgroundLutPath
+    )
+
+    fun notifyEditedPhotoSaved() {
+        refreshLatestPhoto()
+        refreshPortraitSessions()
     }
 
     private fun refreshLatestPhoto() {

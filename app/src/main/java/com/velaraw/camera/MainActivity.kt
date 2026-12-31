@@ -30,6 +30,7 @@ import com.velaraw.camera.ui.screens.CameraScreen
 import com.velaraw.camera.ui.screens.DiagnosticLabScreen
 import com.velaraw.camera.ui.screens.GalleryPreviewScreen
 import com.velaraw.camera.ui.screens.PermissionScreen
+import com.velaraw.camera.ui.screens.PortraitEditorScreen
 import com.velaraw.camera.ui.screens.SettingsScreen
 import com.velaraw.camera.ui.state.AppScreen
 import com.velaraw.camera.ui.state.VelaViewModel
@@ -50,6 +51,10 @@ class MainActivity : ComponentActivity() {
             val screen by viewModel.currentScreen.collectAsState()
             val lastPhoto by viewModel.lastPhoto.collectAsState()
             val diagnostics by viewModel.diagnostics.collectAsState()
+            val activeEditSessionId by viewModel.activeEditSessionId.collectAsState()
+            val editSessions by viewModel.editSessions.collectAsState()
+            val portraitEditStorageBytes by viewModel.portraitEditStorageBytes.collectAsState()
+            val isImportingPortrait by viewModel.isImportingPortrait.collectAsState()
 
             var hasCameraPermission by remember {
                 mutableStateOf(
@@ -78,6 +83,12 @@ class MainActivity : ComponentActivity() {
                 if (uri != null) viewModel.importCustomCubeLut(this@MainActivity, uri, isSubject = false)
             }
 
+            val galleryImportLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenDocument()
+            ) { uri ->
+                if (uri != null) viewModel.importGalleryPhotoToEditor(this@MainActivity, uri)
+            }
+
             VelaRawTheme(
                 clearChem = settings.clearChem,
                 atmosphere = atmosphere
@@ -104,7 +115,7 @@ class MainActivity : ComponentActivity() {
                                     ) + fadeIn(spring(stiffness = Spring.StiffnessMedium))) togetherWith
                                         fadeOut(spring(stiffness = Spring.StiffnessMedium))
                                 }
-                                AppScreen.GALLERY -> {
+                                AppScreen.GALLERY, AppScreen.PORTRAIT_EDITOR -> {
                                     (scaleIn(
                                         initialScale = 0.90f,
                                         animationSpec = spring(
@@ -137,11 +148,26 @@ class MainActivity : ComponentActivity() {
                                         onOpenGallery = { p, activeUri -> viewModel.openInGallery(this@MainActivity, p, activeUri) },
                                         onDelete = { viewModel.deletePhoto(it) },
                                         onRetryJob = { viewModel.retryJob(it) },
-                                        onOpenDiagnosticLab = { viewModel.navigateTo(AppScreen.DIAGNOSTIC_LAB) }
+                                        onOpenDiagnosticLab = { viewModel.navigateTo(AppScreen.DIAGNOSTIC_LAB) },
+                                        onOpenPortraitEditor = { p -> viewModel.openPortraitEditorForPhoto(p) },
+                                        onImportToEditor = { galleryImportLauncher.launch(arrayOf("image/*")) }
                                     )
                                 } else {
                                     CameraScreen(viewModel = viewModel)
                                 }
+                            }
+                            AppScreen.PORTRAIT_EDITOR -> {
+                                PortraitEditorScreen(
+                                    initialSessionId = activeEditSessionId,
+                                    sessions = editSessions,
+                                    isImporting = isImportingPortrait,
+                                    atmosphereBitmap = atmosphereBitmap,
+                                    loadDualLuts = { viewModel.loadDualLutsCached() },
+                                    onSelectSession = { sid -> viewModel.openPortraitEditor(sid) },
+                                    onImportFromGallery = { galleryImportLauncher.launch(arrayOf("image/*")) },
+                                    onExportComplete = { viewModel.notifyEditedPhotoSaved() },
+                                    onBack = { viewModel.navigateTo(AppScreen.CAMERA) }
+                                )
                             }
                             AppScreen.SETTINGS -> {
                                 val depthStatus by viewModel.depthEngineTelemetry.collectAsState()
@@ -157,6 +183,8 @@ class MainActivity : ComponentActivity() {
                                     onImportSubjectLut = { subjectLutLauncher.launch(arrayOf("*/*")) },
                                     onImportBackgroundLut = { backgroundLutLauncher.launch(arrayOf("*/*")) },
                                     onResetLumoLuts = { viewModel.resetLumoLuts() },
+                                    portraitEditStorageBytes = portraitEditStorageBytes,
+                                    onClearPortraitEditData = { viewModel.clearPortraitEditData() },
                                     onBack = { viewModel.navigateTo(AppScreen.CAMERA) },
                                     onUpdateSettings = { viewModel.updateSettings(it) },
                                     onUpdateClearChem = { viewModel.updateClearChem(it) },

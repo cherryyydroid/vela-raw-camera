@@ -27,7 +27,9 @@ import com.velaraw.camera.data.OutputResolution
 import com.velaraw.camera.data.RenderStageTimings
 import com.velaraw.camera.data.ResolutionClass
 import com.velaraw.camera.diagnostic.PortraitDiagnosticLab
+import com.velaraw.camera.editor.PortraitSessionStore
 import com.velaraw.camera.gpu.GlesPortraitProcessor
+import com.velaraw.camera.gpu.HybridPortraitGlEngine
 import com.velaraw.camera.portrait.BokehRenderer
 import com.velaraw.camera.portrait.OcclusionAwareBokehRenderer
 import com.velaraw.camera.portrait.PortraitDepthEngine
@@ -124,7 +126,9 @@ class PortraitJobManager(
         val lumoOutputInfo: String? = null,
         val failureReason: String? = null,
         val attemptCount: Int = 0,
-        val timings: RenderStageTimings? = null
+        val timings: RenderStageTimings? = null,
+        val editSessionId: String? = null,
+        val portraitSessionLimit: Int = 60
     ) {
         fun toCapturedPhoto(fallbackUri: Uri? = null): CapturedPhoto? {
             val targetUri = lumoUri ?: rawPortraitUri ?: previewUri ?: dngUri ?: fallbackUri ?: return null
@@ -156,7 +160,8 @@ class PortraitJobManager(
                 resolutionClass = resolutionClass,
                 sourceResolutionLabel = sourceResolutionLabel,
                 failureReason = failureReason,
-                stageTimings = timings
+                stageTimings = timings,
+                editSessionId = editSessionId
             )
         }
     }
@@ -357,7 +362,8 @@ class PortraitJobManager(
         companionFormat: CompanionFormat,
         captureWallMs: Long,
         shutterElapsedMs: Long,
-        jpegSourceSizeLabel: String
+        jpegSourceSizeLabel: String,
+        portraitSessionLimit: Int = 60
     ): PortraitJobRecord = withContext(Dispatchers.IO) {
         val (jobId, spoolDir) = allocateSpoolDir()
         File(spoolDir, "frame_0.jpg").writeBytes(jpegBytes)
@@ -394,7 +400,8 @@ class PortraitJobManager(
             saveDepthMap = saveDepthMap,
             companionFormat = companionFormat,
             captureWallMs = captureWallMs,
-            sourceResolutionLabel = jpegSourceSizeLabel
+            sourceResolutionLabel = jpegSourceSizeLabel,
+            portraitSessionLimit = portraitSessionLimit
         )
         synchronized(jobsLock) {
             val next = (listOf(record) + _jobs.value).take(24)
@@ -608,6 +615,7 @@ class PortraitJobManager(
 
             var rawOutBmp: Bitmap? = null
             var lumoOutBmp: Bitmap? = null
+            var handedOffBaseForSession = false
             try {
                 // 2. Parallel AI Engine (Branch A ML Kit full/multi || Branch B warm DA-V2 INT8 / Depth Pro 2-S 288x384)
                 val tapFocus = if (rec.tapFocusNormX != null && rec.tapFocusNormY != null) {
@@ -674,23 +682,24 @@ class PortraitJobManager(
                 var compLutMs = 0L
 
                 val mrtRes = try {
-                    GlesPortraitProcessor.renderFusedPortraitMrtGles30(
+                    HybridPortraitGlEngine.renderCaptureDualMrt(
                         sharpSource = crispPortrait,
                         invDepth = invDepthField,
                         subjectMatte = matteField,
+                        subjectIds = depthResult.subjectIds,
                         dmW = depthResult.width,
                         dmH = depthResult.height,
                         focalDepth = depthResult.focalDepth,
+                        selectedSubjectId = depthResult.selectedSubjectId,
                         fStop = rec.aperture,
-                        wbGrid = neutralWb,
-                        applyWbCorrection = false,
                         subjectLut = subjLut,
                         backgroundLut = bgLut,
                         lutIntensity = rec.lutIntensity,
-                        wantLumo = wantLumo
+                        wantLumo = wantLumo,
+                        focusPoint = depthResult.positivePromptNorm ?: (0.5f to 0.45f)
                     )
                 } catch (t: Throwable) {
-                    diagErrors.add("GLES-MRT ${t.javaClass.simpleName}")
+                    diagErrors.add("GLES-Creamy ${t.javaClass.simpleName}")
                     null
                 }
 
@@ -920,7 +929,8 @@ class PortraitJobManager(
                         rawOutputInfo = rawOutputInfo,
                         lumoOutputInfo = lumoOutputInfo,
                         failureReason = null,
-                        timings = timings
+                        timings = timings,
+                        editSessionId = jobId
                     )
                 }
 
@@ -933,10 +943,56 @@ class PortraitJobManager(
                     else -> "RAW ${tierMp}MP"
                 }
                 _statusToast.value = "$savedLabel saved · ${String.format(Locale.US, "%.1fs", totalFinalMs / 1000f)} ($gpuBackend)"
+
+                // Async sidecar save for instant non-destructive Portrait Editor (zero added shutter latency!)
+                handedOffBaseForSession = true
+                val sessionState = PortraitSessionStore.PortraitEditState(
+                    sessionId = jobId,
+                    createdAtMs = rec.createdMs,
+                    lensLabel = lensLabel,
+                    width = fw,
+                    height = fh,
+                    focusX = depthResult.positivePromptNorm?.first ?: 0.5f,
+                    focusY = depthResult.positivePromptNorm?.second ?: 0.45f,
+                    selectedSubjectId = depthResult.selectedSubjectId,
+                    focalDepth = depthResult.focalDepth,
+                    fStop = rec.aperture,
+                    lutIntensity = rec.lutIntensity,
+                    hasBrushEdits = false,
+                    latestRawUri = rawPortraitUri?.toString(),
+                    latestLumoUri = lumoPortraitUri?.toString(),
+                    iso = rec.iso,
+                    exposureTimeNs = rec.exposureTimeNs,
+                    focalEquivMm = rec.focalPreset.equivMm
+                )
+                val sessionInvDepth = invDepthField.copyOf()
+                val sessionMatte = matteField.copyOf()
+                val sessionIds = depthResult.subjectIds?.copyOf()
+                val dmW = depthResult.width
+                val dmH = depthResult.height
+                val sessionCap = rec.portraitSessionLimit
+                fastScope.launch(Dispatchers.IO) {
+                    try {
+                        PortraitSessionStore.saveNewSession(
+                            context = context,
+                            state = sessionState,
+                            sharpSource = crispPortrait,
+                            depthNorm = sessionInvDepth,
+                            subjectMatte = sessionMatte,
+                            subjectIds = sessionIds,
+                            dmW = dmW,
+                            dmH = dmH,
+                            maxSessionsCap = sessionCap
+                        )
+                    } catch (_: Throwable) {
+                    } finally {
+                        if (!crispPortrait.isRecycled) crispPortrait.recycle()
+                    }
+                }
             } finally {
                 if (lumoOutBmp != null && lumoOutBmp !== rawOutBmp && !lumoOutBmp.isRecycled) lumoOutBmp.recycle()
                 if (rawOutBmp != null && rawOutBmp !== crispPortrait && !rawOutBmp.isRecycled) rawOutBmp.recycle()
-                if (!crispPortrait.isRecycled) crispPortrait.recycle()
+                if (!handedOffBaseForSession && !crispPortrait.isRecycled) crispPortrait.recycle()
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -1720,6 +1776,15 @@ class PortraitJobManager(
         return if (count > 0) (sum / count).toFloat() else 0f
     }
 
+    fun loadDualLutsCached(
+        subjectLutPath: String?,
+        backgroundLutPath: String?
+    ): Pair<CubeLutEngine.CubeLut3D, CubeLutEngine.CubeLut3D> {
+        val subj = loadCubeLutWithFallback(subjectLutPath, CubeLutEngine.DEFAULT_SUBJECT_ASSET, CubeLutEngine.DEFAULT_SUBJECT_LABEL).first
+        val bg = loadCubeLutWithFallback(backgroundLutPath, CubeLutEngine.DEFAULT_BACKGROUND_ASSET, CubeLutEngine.DEFAULT_BACKGROUND_LABEL).first
+        return subj to bg
+    }
+
     private fun loadCubeLutWithFallback(
         customFilePath: String?,
         defaultAsset: String,
@@ -2116,6 +2181,8 @@ class PortraitJobManager(
                     r.lumoOutputInfo?.let { put("lumoOutputInfo", it) }
                     r.failureReason?.let { put("failureReason", it) }
                     put("attemptCount", r.attemptCount)
+                    r.editSessionId?.let { put("editSessionId", it) }
+                    put("portraitSessionLimit", r.portraitSessionLimit)
                 }
                 arr.put(obj)
             }

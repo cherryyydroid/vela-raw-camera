@@ -32,8 +32,140 @@ object SubjectSelectionLogic {
         val engineName: String,
         val coveragePct: Float,
         val usedMlKit: Boolean,
-        val positivePromptNorm: Pair<Float, Float>?
+        val positivePromptNorm: Pair<Float, Float>?,
+        val subjectIds: ByteArray = ByteArray(0),
+        val selectedSubjectId: Int = -1,
+        val subjectCount: Int = 0
     )
+
+    data class EditorTapResolution(
+        val selectedSubjectId: Int, // >0 = full subject lock, 0 = depth-only background focus
+        val focalDepth: Float
+    )
+
+    /**
+     * Builds an 8-bit working-resolution `subject_ids` map (`0` = background, `1..min(N,250)` = distinct
+     * detected subjects using winner-take-all highest confidence >= 0.35f).
+     */
+    fun buildSubjectIdMap(
+        subjects: List<SubjectMaskCandidate>,
+        imgW: Int,
+        imgH: Int
+    ): Pair<ByteArray, Int> {
+        val n = imgW * imgH
+        if (n <= 0 || subjects.isEmpty()) return ByteArray(n) to 0
+        val ids = ByteArray(n)
+        val bestConf = FloatArray(n)
+        var assignedCount = 0
+        for (rawIdx in subjects.indices) {
+            if (assignedCount >= 250) break
+            val subj = subjects[rawIdx]
+            if (subj.width <= 0 || subj.height <= 0 || subj.confidenceMask.size < subj.width * subj.height) continue
+            val nextId = assignedCount + 1
+            var wroteAny = false
+            val xEnd = (subj.startX + subj.width).coerceAtMost(imgW)
+            val yEnd = (subj.startY + subj.height).coerceAtMost(imgH)
+            for (y in subj.startY.coerceAtLeast(0) until yEnd) {
+                val ly = y - subj.startY
+                val srcRow = ly * subj.width
+                val dstRow = y * imgW
+                for (x in subj.startX.coerceAtLeast(0) until xEnd) {
+                    val lx = x - subj.startX
+                    val c = subj.confidenceMask[srcRow + lx]
+                    if (c >= 0.35f && c > bestConf[dstRow + x]) {
+                        bestConf[dstRow + x] = c
+                        ids[dstRow + x] = nextId.toByte()
+                        wroteAny = true
+                    }
+                }
+            }
+            if (wroteAny) assignedCount++
+        }
+        return ids to assignedCount
+    }
+
+    /**
+     * Instant (0ms) editor tap-to-focus resolver:
+     * - Hitting (or tapping within 6% radius of) a detected subject ID locks that ENTIRE subject (`>0`).
+     * - Tapping empty background returns `selectedSubjectId = 0` (depth-only focus so foreground blurs naturally).
+     */
+    fun resolveEditorTapFocus(
+        tapNormX: Float,
+        tapNormY: Float,
+        subjectIds: ByteArray?,
+        depthMap: FloatArray,
+        imgW: Int,
+        imgH: Int
+    ): EditorTapResolution {
+        val n = imgW * imgH
+        if (n <= 0 || depthMap.size < n) return EditorTapResolution(0, 0.72f)
+        val tx = (tapNormX.coerceIn(0f, 1f) * (imgW - 1)).toInt()
+        val ty = (tapNormY.coerceIn(0f, 1f) * (imgH - 1)).toInt()
+
+        val radiusPx = (minOf(imgW, imgH) * 0.06f).toInt().coerceAtLeast(3)
+        var matchedId = 0
+        if (subjectIds != null && subjectIds.size >= n) {
+            val direct = subjectIds[ty * imgW + tx].toInt() and 0xFF
+            if (direct > 0) {
+                matchedId = direct
+            } else {
+                // Search nearest subject ID within 6% circular radius
+                var bestDistSq = Int.MAX_VALUE
+                val rSq = radiusPx * radiusPx
+                val step = (radiusPx / 8).coerceAtLeast(1)
+                val y0 = (ty - radiusPx).coerceAtLeast(0)
+                val y1 = (ty + radiusPx).coerceAtMost(imgH - 1)
+                val x0 = (tx - radiusPx).coerceAtLeast(0)
+                val x1 = (tx + radiusPx).coerceAtMost(imgW - 1)
+                var y = y0
+                while (y <= y1) {
+                    val dy = y - ty
+                    val row = y * imgW
+                    var x = x0
+                    while (x <= x1) {
+                        val dx = x - tx
+                        val dSq = dx * dx + dy * dy
+                        if (dSq <= rSq && dSq < bestDistSq) {
+                            val sid = subjectIds[row + x].toInt() and 0xFF
+                            if (sid > 0) {
+                                bestDistSq = dSq
+                                matchedId = sid
+                            }
+                        }
+                        x += step
+                    }
+                    y += step
+                }
+            }
+        }
+
+        val patchR = (minOf(imgW, imgH) * 0.035f).toInt().coerceIn(4, 28)
+        val samples = ArrayList<Float>(128)
+        val y0 = (ty - patchR).coerceAtLeast(0)
+        val y1 = (ty + patchR).coerceAtMost(imgH - 1)
+        val x0 = (tx - patchR).coerceAtLeast(0)
+        val x1 = (tx + patchR).coerceAtMost(imgW - 1)
+        val step = (patchR / 4).coerceAtLeast(1)
+        var y = y0
+        while (y <= y1) {
+            val row = y * imgW
+            var x = x0
+            while (x <= x1) {
+                if (matchedId == 0 || subjectIds == null || (subjectIds[row + x].toInt() and 0xFF) == matchedId) {
+                    samples.add(depthMap[row + x])
+                }
+                x += step
+            }
+            y += step
+        }
+        val focalDepth = if (samples.isNotEmpty()) {
+            val arr = samples.toFloatArray().also { it.sort() }
+            arr[arr.size / 2].coerceIn(0.02f, 0.99f)
+        } else {
+            depthMap[ty * imgW + tx].coerceIn(0.02f, 0.99f)
+        }
+        return EditorTapResolution(selectedSubjectId = matchedId, focalDepth = focalDepth)
+    }
 
     fun selectSubjectMask(
         imgW: Int,
@@ -48,6 +180,7 @@ object SubjectSelectionLogic {
         if (n <= 0) {
             return SelectionResult(FloatArray(0), "Empty", 0f, false, tapNorm)
         }
+        val (subjectIds, subjectCount) = buildSubjectIdMap(subjects, imgW, imgH)
 
         // Case 1 & 2: User tapped a specific target.
         if (tapNorm != null) {
@@ -60,12 +193,32 @@ object SubjectSelectionLogic {
                 val expanded = expandSubjectMask(matched, imgW, imgH)
                 val cov = computeCoveragePct(expanded)
                 if (cov >= 1.0f) {
+                    val directId = subjectIds[ty * imgW + tx].toInt() and 0xFF
+                    val matchedId = if (directId > 0) {
+                        directId
+                    } else {
+                        // Resolve dominant non-zero ID inside expanded mask
+                        val counts = IntArray(subjectCount + 1)
+                        var bestId = -1
+                        var bestCount = 0
+                        for (i in 0 until n) {
+                            val sid = subjectIds[i].toInt() and 0xFF
+                            if (sid in 1..subjectCount && expanded[i] >= 0.40f) {
+                                val c = ++counts[sid]
+                                if (c > bestCount) { bestCount = c; bestId = sid }
+                            }
+                        }
+                        bestId
+                    }
                     return SelectionResult(
                         mask = expanded,
                         engineName = "ML Kit Subject Seg (Tap Full)",
                         coveragePct = cov,
                         usedMlKit = true,
-                        positivePromptNorm = tapNorm
+                        positivePromptNorm = tapNorm,
+                        subjectIds = subjectIds,
+                        selectedSubjectId = matchedId,
+                        subjectCount = subjectCount
                     )
                 }
             }
@@ -80,7 +233,10 @@ object SubjectSelectionLogic {
                         engineName = "Depth-Guided Connected",
                         coveragePct = cov,
                         usedMlKit = false,
-                        positivePromptNorm = tapNorm
+                        positivePromptNorm = tapNorm,
+                        subjectIds = subjectIds,
+                        selectedSubjectId = 0, // Depth-only focus when tapping empty background!
+                        subjectCount = subjectCount
                     )
                 }
             }
@@ -95,7 +251,10 @@ object SubjectSelectionLogic {
                     engineName = "ML Kit Subject Seg",
                     coveragePct = cov,
                     usedMlKit = true,
-                    positivePromptNorm = tapNorm
+                    positivePromptNorm = tapNorm,
+                    subjectIds = subjectIds,
+                    selectedSubjectId = -1, // Auto lock all primary foreground subjects
+                    subjectCount = subjectCount
                 )
             }
         }
@@ -110,7 +269,10 @@ object SubjectSelectionLogic {
                 engineName = "Depth Saliency Fallback",
                 coveragePct = cov,
                 usedMlKit = false,
-                positivePromptNorm = (sx.toFloat() / (imgW - 1).coerceAtLeast(1)) to (sy.toFloat() / (imgH - 1).coerceAtLeast(1))
+                positivePromptNorm = (sx.toFloat() / (imgW - 1).coerceAtLeast(1)) to (sy.toFloat() / (imgH - 1).coerceAtLeast(1)),
+                subjectIds = subjectIds,
+                selectedSubjectId = if (subjectCount > 0) -1 else 0,
+                subjectCount = subjectCount
             )
         }
 
@@ -119,7 +281,10 @@ object SubjectSelectionLogic {
             engineName = "No Mask Fallback",
             coveragePct = 0f,
             usedMlKit = false,
-            positivePromptNorm = tapNorm
+            positivePromptNorm = tapNorm,
+            subjectIds = subjectIds,
+            selectedSubjectId = 0,
+            subjectCount = subjectCount
         )
     }
 
