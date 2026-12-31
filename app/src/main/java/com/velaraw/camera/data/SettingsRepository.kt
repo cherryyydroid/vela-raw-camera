@@ -37,6 +37,9 @@ class SettingsRepository(context: Context) {
             outputResolution = prefs.getString(KEY_OUTPUT_RESOLUTION, OutputResolution.SUPER_RES_24MP.name)
                 ?.let { runCatching { OutputResolution.valueOf(it) }.getOrNull() }
                 ?: OutputResolution.SUPER_RES_24MP,
+            depthQualityMode = prefs.getString(KEY_DEPTH_QUALITY, DepthQualityMode.DEPTH_PRO_ULTRA.name)
+                ?.let { runCatching { DepthQualityMode.valueOf(it) }.getOrNull() }
+                ?: DepthQualityMode.DEPTH_PRO_ULTRA,
             dualSaveRawAndNeutral = prefs.getBoolean(KEY_DUAL_SAVE, true),
             multiFrameDetailMerge = prefs.getBoolean(KEY_MULTI_FRAME, true),
             shutterFloor = prefs.getString(KEY_SHUTTER_FLOOR, ShutterFloor.FLOOR_1_20.name)
@@ -56,6 +59,11 @@ class SettingsRepository(context: Context) {
             edgeRefinementStrength = prefs.getFloat(KEY_EDGE_REFINEMENT, 0.78f),
             saveDepthMap = prefs.getBoolean(KEY_SAVE_DEPTH, false),
             saveFlatDng = prefs.getBoolean(KEY_SAVE_FLAT_DNG, false),
+            lumoSubjectLutPath = prefs.getString(KEY_SUBJ_LUT_PATH, null)?.takeIf { it.isNotBlank() },
+            lumoSubjectLutName = prefs.getString(KEY_SUBJ_LUT_NAME, "LUMO Subject HNCS (Built-in)") ?: "LUMO Subject HNCS (Built-in)",
+            lumoBackgroundLutPath = prefs.getString(KEY_BG_LUT_PATH, null)?.takeIf { it.isNotBlank() },
+            lumoBackgroundLutName = prefs.getString(KEY_BG_LUT_NAME, "Hasselblad Background (Built-in)") ?: "Hasselblad Background (Built-in)",
+            lumoLutIntensity = prefs.getFloat(KEY_LUT_INTENSITY, 1.0f).coerceIn(0f, 1f),
             clearChem = clearChem
         )
     }
@@ -78,6 +86,7 @@ class SettingsRepository(context: Context) {
         prefs.edit().apply {
             putBoolean(KEY_PRIORITIZE_64MP, s.prioritize64Mp)
             putString(KEY_OUTPUT_RESOLUTION, s.outputResolution.name)
+            putString(KEY_DEPTH_QUALITY, s.depthQualityMode.name)
             putBoolean(KEY_DUAL_SAVE, s.dualSaveRawAndNeutral)
             putBoolean(KEY_MULTI_FRAME, s.multiFrameDetailMerge)
             putString(KEY_SHUTTER_FLOOR, s.shutterFloor.name)
@@ -91,6 +100,11 @@ class SettingsRepository(context: Context) {
             putFloat(KEY_EDGE_REFINEMENT, s.edgeRefinementStrength)
             putBoolean(KEY_SAVE_DEPTH, s.saveDepthMap)
             putBoolean(KEY_SAVE_FLAT_DNG, s.saveFlatDng)
+            putString(KEY_SUBJ_LUT_PATH, s.lumoSubjectLutPath)
+            putString(KEY_SUBJ_LUT_NAME, s.lumoSubjectLutName)
+            putString(KEY_BG_LUT_PATH, s.lumoBackgroundLutPath)
+            putString(KEY_BG_LUT_NAME, s.lumoBackgroundLutName)
+            putFloat(KEY_LUT_INTENSITY, s.lumoLutIntensity.coerceIn(0f, 1f))
 
             putFloat(KEY_BLUR, s.clearChem.blurIntensity)
             putFloat(KEY_TINT, s.clearChem.surfaceTint)
@@ -108,6 +122,7 @@ class SettingsRepository(context: Context) {
     companion object {
         private const val KEY_PRIORITIZE_64MP = "prioritize_64mp"
         private const val KEY_OUTPUT_RESOLUTION = "output_resolution"
+        private const val KEY_DEPTH_QUALITY = "depth_quality_mode"
         private const val KEY_DUAL_SAVE = "dual_save"
         private const val KEY_MULTI_FRAME = "multi_frame"
         private const val KEY_SHUTTER_FLOOR = "shutter_floor"
@@ -121,6 +136,11 @@ class SettingsRepository(context: Context) {
         private const val KEY_EDGE_REFINEMENT = "edge_refinement"
         private const val KEY_SAVE_DEPTH = "save_depth"
         private const val KEY_SAVE_FLAT_DNG = "save_flat_dng"
+        private const val KEY_SUBJ_LUT_PATH = "lumo_subj_lut_path"
+        private const val KEY_SUBJ_LUT_NAME = "lumo_subj_lut_name"
+        private const val KEY_BG_LUT_PATH = "lumo_bg_lut_path"
+        private const val KEY_BG_LUT_NAME = "lumo_bg_lut_name"
+        private const val KEY_LUT_INTENSITY = "lumo_lut_intensity"
 
         private const val KEY_BLUR = "cc_blur"
         private const val KEY_TINT = "cc_tint"

@@ -63,7 +63,7 @@ android {
     }
 
     androidResources {
-        noCompress += listOf("onnx", "tflite")
+        noCompress += listOf("onnx", "tflite", "cube")
     }
 }
 

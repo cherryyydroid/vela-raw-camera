@@ -8,24 +8,23 @@ import android.media.FaceDetector
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.segmentation.subject.SubjectSegmentation
 import com.google.mlkit.vision.segmentation.subject.SubjectSegmenterOptions
+import com.velaraw.camera.data.DepthQualityMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import java.io.File
 import kotlin.math.abs
 
 /**
- * Hybrid focal-plane depth allocation engine combining:
- * 1. Offline quantized Depth Anything V2 Small (ONNX Runtime) for continuous relative depth D(x, y) in [0..1]
- *    normalized to 2nd–98th percentile and smoothed with a Fast RGB Guided Filter (radius ~14px)
- *    BEFORE computing Circle-of-Confusion so flat surfaces (signboards, walls) hold one consistent depth.
- * 2. ML Kit Subject Segmentation refined with 3-channel RGB Fast Guided Filter for crisp hair/shoulder matte.
- * 3. Bounded LRU inference cache keyed by `jobId` so Fast Preview -> Final Render and Diagnostic Lab
- *    reuse neural depth & matte with ZERO duplicate inference.
- * 4. Strictly NO edge/Laplacian sharpness fallback: if neural model is unavailable, falls back cleanly
- *    to ML Kit Subject Segmentation + guided alpha matting ONLY (zero fake patches).
+ * Maximum-quality sequential depth & segmentation orchestrator:
+ * 1. **Apple Depth Pro Split Mobile (`1536×1536 q4f16`)** (default) with automatic fallback to
+ *    Fast Depth (`Depth Anything V2 Small Q8`) on low storage or runtime error.
+ * 2. **Meta SAM 2.1 Hiera-Small (FP32 split)** universal tap-to-focus segmenter with ML Kit fallback.
+ * 3. Strictly max 1 active ONNX `OrtSession` at any instant via [com.velaraw.camera.ml.OnnxModelStore].
+ * 4. RGB Fast Guided Filter fused with Apple Depth Pro depth edges for strand-level hair precision.
  */
-class PortraitDepthEngine(context: Context? = null) {
+class PortraitDepthEngine(private val context: Context? = null) {
 
     data class DepthResult(
         val depthMap: FloatArray,
@@ -47,17 +46,20 @@ class PortraitDepthEngine(context: Context? = null) {
         val guidedFilterMs: Long = 0L,
         val cocMs: Long = 0L,
         val backendLabel: String = "CPU",
-        val usedEdgeSam: Boolean = false,
+        val usedEdgeSam: Boolean = false, // kept for checkpoint compat; true when SAM 2.1 Small succeeded
         val edgeSamMs: Long = 0L,
         val edgeSamTelemetry: String = "Fallback (ML Kit)",
         val positivePromptNorm: Pair<Float, Float>? = null,
-        val negativePromptsNorm: List<Pair<Float, Float>> = emptyList()
+        val negativePromptsNorm: List<Pair<Float, Float>> = emptyList(),
+        val usedDepthPro: Boolean = false,
+        val depthProImageMs: Long = 0L,
+        val depthProPatchMs: Long = 0L,
+        val depthProDecoderMs: Long = 0L,
+        val depthProBatchK: Int = 0,
+        val sam2EncoderMs: Long = 0L,
+        val sam2DecoderMs: Long = 0L,
+        val peakMemoryReport: String = ""
     ) {
-        /**
-         * Exports a smooth continuous 8-bit grayscale focus-plane proximity map where
-         * 255 = on focal plane / sharp subject and 0 = farthest out-of-focus background,
-         * enabling live AGSL refocusing with true progressive distance falloff.
-         */
         fun toGrayscaleBitmap(): Bitmap {
             val useMap = if (cocMap.size == width * height) cocMap else null
             val pixels = IntArray(width * height) { i ->
@@ -89,11 +91,19 @@ class PortraitDepthEngine(context: Context? = null) {
         val engineTelemetry: String,
         val backendLabel: String,
         val faceBounds: IntArray?,
-        val usedEdgeSam: Boolean = false,
-        val edgeSamMs: Long = 0L,
-        val edgeSamTelemetry: String = "Fallback (ML Kit)",
+        val usedSam2: Boolean = false,
+        val sam2TotalMs: Long = 0L,
+        val sam2Telemetry: String = "Fallback (ML Kit)",
         val positivePromptNorm: Pair<Float, Float>? = null,
-        val negativePromptsNorm: List<Pair<Float, Float>> = emptyList()
+        val negativePromptsNorm: List<Pair<Float, Float>> = emptyList(),
+        val usedDepthPro: Boolean = false,
+        val depthProImageMs: Long = 0L,
+        val depthProPatchMs: Long = 0L,
+        val depthProDecoderMs: Long = 0L,
+        val depthProBatchK: Int = 0,
+        val sam2EncoderMs: Long = 0L,
+        val sam2DecoderMs: Long = 0L,
+        val peakMemoryReport: String = ""
     )
 
     private val cacheLock = Any()
@@ -103,17 +113,23 @@ class PortraitDepthEngine(context: Context? = null) {
         }
     }
 
+    private val depthProEstimator: DepthProSplitEstimator? =
+        context?.let { DepthProSplitEstimator(it.applicationContext) }
+
     private val monocularEstimator: MonocularDepthEstimator? =
         context?.let { MonocularDepthEstimator(it.applicationContext) }
 
-    private val edgeSamSegmenter: EdgeSamSegmenter? =
-        context?.let { EdgeSamSegmenter(it.applicationContext) }
+    private val sam2Segmenter: Sam2SmallSegmenter? =
+        context?.let { Sam2SmallSegmenter(it.applicationContext) }
 
     val modelStatus: StateFlow<MonocularDepthEstimator.EngineStatus>?
         get() = monocularEstimator?.status
 
-    val edgeSamStatus: StateFlow<EdgeSamSegmenter.EngineStatus>?
-        get() = edgeSamSegmenter?.status
+    val depthProStatus: StateFlow<DepthProSplitEstimator.EngineStatus>?
+        get() = depthProEstimator?.status
+
+    val edgeSamStatus: StateFlow<Sam2SmallSegmenter.EngineStatus>?
+        get() = sam2Segmenter?.status
 
     private val segmenter by lazy {
         val options = SubjectSegmenterOptions.Builder()
@@ -123,7 +139,8 @@ class PortraitDepthEngine(context: Context? = null) {
     }
 
     suspend fun warmupDepthModel(): MonocularDepthEstimator.EngineStatus? {
-        edgeSamSegmenter?.warmupAndReportStatus()
+        depthProEstimator?.warmupAndReportStatus()
+        sam2Segmenter?.warmupAndReportStatus()
         return monocularEstimator?.warmupAndReportStatus()
     }
 
@@ -142,9 +159,10 @@ class PortraitDepthEngine(context: Context? = null) {
         rotationDegrees: Int = 0,
         cacheKey: String? = null,
         focusDepthOverride: Float? = null,
-        depthInputLongEdge: Int = 350
+        depthInputLongEdge: Int = 350,
+        depthQualityMode: DepthQualityMode = DepthQualityMode.DEPTH_PRO_ULTRA,
+        workDir: File? = null
     ): DepthResult = withContext(Dispatchers.Default) {
-        // Fast path: reuse cached neural depth & matte if preview already computed them for this job!
         if (cacheKey != null) {
             val cached = synchronized(cacheLock) { inferenceCache[cacheKey] }
             if (cached != null) {
@@ -157,7 +175,6 @@ class PortraitDepthEngine(context: Context? = null) {
             }
         }
 
-        // 1. Guarantee TRUE upright display orientation BEFORE both neural depth and ML Kit segmentation.
         val normalizedRot = ((rotationDegrees % 360) + 360) % 360
         val uprightSource = if (normalizedRot != 0) {
             val matrix = Matrix().apply { postRotate(normalizedRot.toFloat()) }
@@ -176,29 +193,76 @@ class PortraitDepthEngine(context: Context? = null) {
             uprightSource
         }
 
-        try {
-            // (a) Offline neural monocular depth D(x, y) in [0..1] (2nd–98th percentile normalized).
-            val monoDepth = monocularEstimator?.estimateDepth(
-                uprightSource = workBitmap,
-                targetW = w,
-                targetH = h,
-                longEdgeInput = depthInputLongEdge
-            )
-            val usedMono = monoDepth != null
-            val depthInfMs = monoDepth?.inferenceMs ?: 0L
-            val backendLabel = monoDepth?.backendLabel ?: (monocularEstimator?.currentBackendLabel ?: "CPU")
+        val scratchDir = workDir ?: File(context?.cacheDir ?: File("."), "vela_tmp_${System.nanoTime()}").also { it.mkdirs() }
+        val memNotes = ArrayList<String>(2)
 
-            // (b) Smooth monocular depth first so EdgeSAM can pick accurate negative background prompts.
+        try {
+            // (a) Primary depth: Apple Depth Pro Split Mobile (1536px q4f16); fallback: Fast DA-V2.
+            var rawDepthVals: FloatArray? = null
+            var usedDepthPro = false
+            var usedMono = false
+            var depthInfMs = 0L
+            var dpImgMs = 0L
+            var dpPatchMs = 0L
+            var dpDecMs = 0L
+            var dpBatchK = 0
+            var backendLabel = "CPU"
+            var depthTelemetry = "Fallback (ML Kit)"
+
+            if (depthQualityMode == DepthQualityMode.DEPTH_PRO_ULTRA && depthProEstimator != null) {
+                val dpOut = depthProEstimator.estimateDepth(
+                    uprightSource = workBitmap,
+                    targetW = w,
+                    targetH = h,
+                    workDir = scratchDir
+                )
+                if (dpOut != null) {
+                    rawDepthVals = dpOut.values
+                    usedDepthPro = true
+                    usedMono = true
+                    depthInfMs = dpOut.timings.totalMs
+                    dpImgMs = dpOut.timings.imageEncoderMs
+                    dpPatchMs = dpOut.timings.patchEncoderMs
+                    dpDecMs = dpOut.timings.decoderMs
+                    dpBatchK = dpOut.timings.patchBatchSizeUsed
+                    backendLabel = dpOut.backendLabel
+                    depthTelemetry = depthProEstimator.status.value.formatTelemetry()
+                    if (dpOut.timings.peakMemoryReport.isNotBlank()) memNotes.add(dpOut.timings.peakMemoryReport)
+                }
+            }
+
+            if (rawDepthVals == null) {
+                val monoDepth = monocularEstimator?.estimateDepth(
+                    uprightSource = workBitmap,
+                    targetW = w,
+                    targetH = h,
+                    longEdgeInput = depthInputLongEdge
+                )
+                if (monoDepth != null) {
+                    rawDepthVals = monoDepth.values
+                    usedMono = true
+                    depthInfMs = monoDepth.inferenceMs
+                    backendLabel = monoDepth.backendLabel
+                    val prefix = if (depthQualityMode == DepthQualityMode.DEPTH_PRO_ULTRA) "Fallback -> " else ""
+                    depthTelemetry = "$prefix${monocularEstimator?.status?.value?.formatTelemetry() ?: "Fast DA-V2"}"
+                } else {
+                    depthTelemetry = depthProEstimator?.status?.value?.formatTelemetry()
+                        ?: monocularEstimator?.status?.value?.formatTelemetry()
+                        ?: "Fallback (ML Kit)"
+                }
+            }
+
+            // (b) Smooth depth via RGB Guided Filter (gentle radius for 1536px Depth Pro to preserve crisp hair edges).
             val tGuidedDepth0 = System.nanoTime()
-            val smoothDepth: FloatArray? = if (monoDepth != null) {
+            val smoothDepth: FloatArray? = if (rawDepthVals != null) {
                 GuidedFilterRefiner.refine(
                     guideBitmap = workBitmap,
-                    rawMask = monoDepth.values,
+                    rawMask = rawDepthVals,
                     width = w,
                     height = h,
-                    strength = 1.0f,
-                    radiusOverride = 14,
-                    epsOverride = 0.008f
+                    strength = if (usedDepthPro) 0.55f else 1.0f,
+                    radiusOverride = if (usedDepthPro) 6 else 14,
+                    epsOverride = if (usedDepthPro) 0.004f else 0.008f
                 )
             } else null
             val guidedDepthMs = ((System.nanoTime() - tGuidedDepth0) / 1_000_000L).coerceAtLeast(0L)
@@ -206,39 +270,44 @@ class PortraitDepthEngine(context: Context? = null) {
             val faceBounds = findPrimaryFaceBounds(workBitmap, w, h)
             val promptNorm = tapFocusNorm?.let { (tx, ty) ->
                 tx.coerceIn(0.04f, 0.96f) to ty.coerceIn(0.04f, 0.96f)
-            } ?: EdgeSamSegmenter.selectAutoPromptPoint(faceBounds, smoothDepth, w, h)
+            } ?: Sam2SmallSegmenter.selectAutoPromptPoint(faceBounds, smoothDepth, w, h)
+            val negPrompts = if (smoothDepth != null) {
+                Sam2SmallSegmenter.sampleNegativeBackgroundPoints(smoothDepth, w, h, promptNorm, maxPoints = 3)
+            } else emptyList()
 
-            // (c) Primary: Universal Tap-to-Focus EdgeSAM 3x ONNX; Fallback: ML Kit Subject Segmentation.
+            // (c) Primary: Meta SAM 2.1 Hiera-Small (sequential 2-phase); Fallback: ML Kit Subject Segmentation.
             val tSeg0 = System.nanoTime()
-            var usedEdgeSam = false
-            var edgeSamMs = 0L
-            var negPrompts: List<Pair<Float, Float>> = emptyList()
+            var usedSam2 = false
+            var sam2EncMs = 0L
+            var sam2DecMs = 0L
+            var sam2TotalMs = 0L
             var usedMlKit = false
             var rawSegMask: FloatArray? = null
 
-            val edgeOut = edgeSamSegmenter?.segmentWithPrompt(
-                uprightBitmap = workBitmap,
-                positivePromptNorm = promptNorm,
-                depthMap = smoothDepth,
-                depthW = w,
-                depthH = h,
+            val samOut = sam2Segmenter?.segmentWithPrompt(
+                uprightSource = workBitmap,
+                positiveNorm = promptNorm,
+                negativeNorms = negPrompts,
                 targetW = w,
-                targetH = h
+                targetH = h,
+                workDir = scratchDir
             )
-            if (edgeOut != null) {
-                val mask = edgeOut.probabilityMask
+            if (samOut != null) {
+                val mask = samOut.probabilityMask
                 var sum = 0f
                 for (v in mask) sum += v
                 val mean = sum / mask.size.coerceAtLeast(1)
-                if (mean in 0.015f..0.95f) {
-                    usedEdgeSam = true
-                    edgeSamMs = edgeOut.inferenceMs
-                    negPrompts = edgeOut.negativePromptsNorm
+                if (mean in 0.012f..0.96f) {
+                    usedSam2 = true
+                    sam2EncMs = samOut.encoderMs
+                    sam2DecMs = samOut.decoderMs
+                    sam2TotalMs = samOut.totalMs
                     rawSegMask = mask
+                    if (samOut.peakMemoryReport.isNotBlank()) memNotes.add(samOut.peakMemoryReport)
                 }
             }
 
-            if (!usedEdgeSam) {
+            if (!usedSam2) {
                 rawSegMask = runCatching {
                     val input = InputImage.fromBitmap(workBitmap, 0)
                     val result = segmenter.process(input).await()
@@ -256,16 +325,14 @@ class PortraitDepthEngine(context: Context? = null) {
                     if (mean in 0.025f..0.94f) {
                         usedMlKit = true
                         arr
-                    } else {
-                        null
-                    }
+                    } else null
                 }.getOrNull()
             }
             val segMs = ((System.nanoTime() - tSeg0) / 1_000_000L).coerceAtLeast(0L)
 
-            // (d) RGB Fast Guided Filter refinement for hair-strand / mirror-stalk / leaf / object edges.
+            // (d) RGB Fast Guided Filter + Apple Depth Pro depth-edge fusion for strand-level hair/mirror precision.
             val tGuidedMatte0 = System.nanoTime()
-            val refinedMatte: FloatArray? = if (rawSegMask != null && (usedEdgeSam || usedMlKit)) {
+            val rgbGuidedMatte: FloatArray? = if (rawSegMask != null && (usedSam2 || usedMlKit)) {
                 GuidedFilterRefiner.refine(
                     guideBitmap = workBitmap,
                     rawMask = rawSegMask,
@@ -273,28 +340,31 @@ class PortraitDepthEngine(context: Context? = null) {
                     height = h,
                     strength = edgeRefinementStrength
                 )
+            } else null
+
+            val refinedMatte: FloatArray? = if (rgbGuidedMatte != null && smoothDepth != null && usedDepthPro) {
+                val zCenter = resolveFocalDepth(faceBounds, smoothDepth, rgbGuidedMatte, w, h, tapFocusNorm)
+                fuseMatteWithDepthProEdges(rgbGuidedMatte, smoothDepth, zCenter)
             } else {
-                null
+                rgbGuidedMatte
             }
 
-            val depthConf: FloatArray? = if (smoothDepth != null && monoDepth != null) {
-                estimateDepthConfidence(monoDepth.values, smoothDepth, refinedMatte, w, h)
+            val depthConf: FloatArray? = if (smoothDepth != null && rawDepthVals != null) {
+                estimateDepthConfidence(rawDepthVals, smoothDepth, refinedMatte, w, h)
             } else null
             val guidedMs = guidedDepthMs + ((System.nanoTime() - tGuidedMatte0) / 1_000_000L).coerceAtLeast(0L)
 
-            val telemetryLabel = monocularEstimator?.status?.value?.formatTelemetry()
-                ?: if (usedMlKit) "Fallback (ML Kit)" else "Fallback (ML Kit) · No neural model"
-            val edgeTelemetry = if (usedEdgeSam) {
-                edgeSamSegmenter?.status?.value?.formatTelemetry() ?: "EdgeSAM 3x (ONNX)"
+            val segTelemetry = if (usedSam2) {
+                sam2Segmenter?.status?.value?.formatTelemetry() ?: "SAM 2.1 Hiera-Small"
             } else {
-                val base = edgeSamSegmenter?.status?.value?.detail ?: "Unavailable"
+                val base = sam2Segmenter?.status?.value?.detail ?: "Unavailable"
                 "Fallback (ML Kit) · $base"
             }
 
             val cached = CachedInference(
                 width = w,
                 height = h,
-                rawDepth = monoDepth?.values,
+                rawDepth = rawDepthVals,
                 smoothDepth = smoothDepth,
                 depthConfidence = depthConf,
                 rawSubjectMask = rawSegMask,
@@ -304,14 +374,22 @@ class PortraitDepthEngine(context: Context? = null) {
                 depthInferenceMs = depthInfMs,
                 segmentationMs = segMs,
                 guidedFilterMs = guidedMs,
-                engineTelemetry = telemetryLabel,
+                engineTelemetry = depthTelemetry,
                 backendLabel = backendLabel,
                 faceBounds = faceBounds,
-                usedEdgeSam = usedEdgeSam,
-                edgeSamMs = edgeSamMs,
-                edgeSamTelemetry = edgeTelemetry,
+                usedSam2 = usedSam2,
+                sam2TotalMs = sam2TotalMs,
+                sam2Telemetry = segTelemetry,
                 positivePromptNorm = promptNorm,
-                negativePromptsNorm = negPrompts
+                negativePromptsNorm = negPrompts,
+                usedDepthPro = usedDepthPro,
+                depthProImageMs = dpImgMs,
+                depthProPatchMs = dpPatchMs,
+                depthProDecoderMs = dpDecMs,
+                depthProBatchK = dpBatchK,
+                sam2EncoderMs = sam2EncMs,
+                sam2DecoderMs = sam2DecMs,
+                peakMemoryReport = memNotes.joinToString(" | ")
             )
 
             if (cacheKey != null) {
@@ -327,13 +405,34 @@ class PortraitDepthEngine(context: Context? = null) {
                 focusDepthOverride = focusDepthOverride
             )
         } finally {
-            if (workBitmap !== uprightSource && !workBitmap.isRecycled) {
-                workBitmap.recycle()
-            }
-            if (uprightSource !== source && !uprightSource.isRecycled) {
-                uprightSource.recycle()
+            if (workDir == null) scratchDir.deleteRecursively()
+            if (workBitmap !== uprightSource && !workBitmap.isRecycled) workBitmap.recycle()
+            if (uprightSource !== source && !uprightSource.isRecycled) uprightSource.recycle()
+        }
+    }
+
+    /**
+     * Refines uncertain SAM 2.1 matte boundary pixels (`0.12..0.88`) using Apple Depth Pro's sharp
+     * `1536×1536` depth discontinuities so stray hair strands and thin gaps stay crisp without halos.
+     */
+    private fun fuseMatteWithDepthProEdges(
+        matte: FloatArray,
+        depthPro: FloatArray,
+        zFocus: Float
+    ): FloatArray {
+        val out = FloatArray(matte.size)
+        for (i in matte.indices) {
+            val m = matte[i].coerceIn(0f, 1f)
+            if (m <= 0.10f || m >= 0.90f) {
+                out[i] = m
+            } else {
+                val delta = depthPro[i] - zFocus
+                // Far background behind focal plane suppresses leaking matte; near-plane boosts strand retention.
+                val depthAgree = ((delta + 0.14f) / 0.20f).coerceIn(0f, 1f)
+                out[i] = (m * 0.78f + (m * depthAgree) * 0.22f).coerceIn(0f, 1f)
             }
         }
+        return out
     }
 
     private fun assembleDepthResultFromInference(
@@ -364,44 +463,19 @@ class PortraitDepthEngine(context: Context? = null) {
                 tapFocusNorm = tapFocusNorm
             )
 
-            val dofDeadZone = BokehRenderer.dofDeadZoneForAperture(fStop)
-            val apertureGain = BokehRenderer.cocApertureGain(fStop)
-
             for (i in 0 until n) {
                 val d = smoothDepth[i]
-                val signedDelta = d - zFocus // positive = closer than focus plane (foreground)
-                val delta = abs(signedDelta)
-                val rawCoc = ((delta - dofDeadZone) * apertureGain).coerceIn(0f, 1f)
-                var monoCoc = rawCoc * rawCoc * (3f - 2f * rawCoc)
-
-                // Keep foreground blur (closer than focus plane) gentle and smooth with no bottom seam.
-                if (signedDelta > 0f) {
-                    monoCoc = (monoCoc * 0.45f).coerceAtMost(0.42f)
-                }
-
-                // Protect sharp hair/glasses/body boundaries with continuous matte without flattening
-                // true geometric depth across the body inside normalizedDepthOut.
-                val coc = if (refinedMatte != null && focusDepthOverride == null) {
-                    val m = refinedMatte[i]
-                    when {
-                        m >= 0.90f -> 0f
-                        m <= 0.08f -> monoCoc
-                        else -> {
-                            val subjectLock = ((m - 0.08f) / 0.82f).coerceIn(0f, 1f)
-                            val smoothLock = subjectLock * subjectLock * (3f - 2f * subjectLock)
-                            monoCoc * (1f - smoothLock)
-                        }
-                    }
-                } else {
-                    monoCoc
-                }
-
-                fusedCoc[i] = coc.coerceIn(0f, 1f)
-                // Preserve natural continuous relative depth (nose -> shoulder -> wall -> trees).
+                val m = refinedMatte?.get(i) ?: 0f
+                val signedCoc = OcclusionAwareBokehRenderer.computeSignedCoc(
+                    inverseDepth = d,
+                    focalDepth = zFocus,
+                    subjectAlpha = if (focusDepthOverride == null) m else 0f,
+                    fStop = fStop
+                )
+                fusedCoc[i] = abs(signedCoc).coerceIn(0f, 1f)
                 normalizedDepthOut[i] = d.coerceIn(0f, 1f)
             }
         } else if (refinedMatte != null) {
-            // Clean ML Kit Subject Segmentation + guided alpha matting ONLY fallback (NO fake patches).
             for (i in 0 until n) {
                 val m = refinedMatte[i].coerceIn(0f, 1f)
                 val bgCoc = (1f - m).coerceIn(0f, 1f)
@@ -436,11 +510,19 @@ class PortraitDepthEngine(context: Context? = null) {
             guidedFilterMs = cached.guidedFilterMs,
             cocMs = cocMs,
             backendLabel = cached.backendLabel,
-            usedEdgeSam = cached.usedEdgeSam,
-            edgeSamMs = cached.edgeSamMs,
-            edgeSamTelemetry = cached.edgeSamTelemetry,
+            usedEdgeSam = cached.usedSam2,
+            edgeSamMs = cached.sam2TotalMs,
+            edgeSamTelemetry = cached.sam2Telemetry,
             positivePromptNorm = cached.positivePromptNorm,
-            negativePromptsNorm = cached.negativePromptsNorm
+            negativePromptsNorm = cached.negativePromptsNorm,
+            usedDepthPro = cached.usedDepthPro,
+            depthProImageMs = cached.depthProImageMs,
+            depthProPatchMs = cached.depthProPatchMs,
+            depthProDecoderMs = cached.depthProDecoderMs,
+            depthProBatchK = cached.depthProBatchK,
+            sam2EncoderMs = cached.sam2EncoderMs,
+            sam2DecoderMs = cached.sam2DecoderMs,
+            peakMemoryReport = cached.peakMemoryReport
         )
     }
 
@@ -642,7 +724,6 @@ class PortraitDepthEngine(context: Context? = null) {
     fun close() {
         synchronized(cacheLock) { inferenceCache.clear() }
         runCatching { segmenter.close() }
-        edgeSamSegmenter?.close()
         monocularEstimator?.close()
     }
 }

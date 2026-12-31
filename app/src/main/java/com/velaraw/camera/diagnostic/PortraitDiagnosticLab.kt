@@ -63,7 +63,10 @@ object PortraitDiagnosticLab {
         val negativePromptsNorm: List<Pair<Float, Float>> = emptyList(),
         val wbGridTelemetry: String = "48-zone (6×8) · Neutral",
         val rawOutputInfo: String? = null,
-        val lumoOutputInfo: String? = null
+        val lumoOutputInfo: String? = null,
+        val peakMemoryReport: String = "",
+        val subjectLutName: String = "",
+        val backgroundLutName: String = ""
     )
 
     private val _latest = MutableStateFlow<Snapshot?>(null)
@@ -84,7 +87,9 @@ object PortraitDiagnosticLab {
         timings: RenderStageTimings,
         wbGridTelemetry: String = "48-zone (6×8) · Neutral",
         rawOutputInfo: String? = null,
-        lumoOutputInfo: String? = null
+        lumoOutputInfo: String? = null,
+        subjectLutName: String = "",
+        backgroundLutName: String = ""
     ) = withContext(Dispatchers.Default) {
         val prev = _latest.value
         val maxDiagEdge = 640
@@ -140,7 +145,10 @@ object PortraitDiagnosticLab {
             negativePromptsNorm = depth.negativePromptsNorm,
             wbGridTelemetry = wbGridTelemetry,
             rawOutputInfo = rawOutputInfo,
-            lumoOutputInfo = lumoOutputInfo
+            lumoOutputInfo = lumoOutputInfo,
+            peakMemoryReport = depth.peakMemoryReport.ifBlank { timings.peakMemoryReport },
+            subjectLutName = subjectLutName,
+            backgroundLutName = backgroundLutName
         )
         _latest.value = snap
 

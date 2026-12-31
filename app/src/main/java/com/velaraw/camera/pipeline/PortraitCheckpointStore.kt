@@ -18,7 +18,7 @@ import java.io.FileOutputStream
  */
 object PortraitCheckpointStore {
 
-    private const val DEPTH_MAGIC = 0x56445055 // "VDPU" v2 (+ EdgeSAM fields)
+    private const val DEPTH_MAGIC = 0x56445056 // "VDPV" v3 (+ Depth Pro Split & SAM 2.1 Small fields)
     private const val MATTE_MAGIC = 0x564D4154 // "VMAT"
     private const val WB_MAGIC = 0x56574238    // "VWB8" (48-zone 6x8 spatial WB grid)
 
@@ -97,10 +97,18 @@ object PortraitCheckpointStore {
                 out.writeInt(result.width)
                 out.writeInt(result.height)
                 out.writeBoolean(result.usedMonocularModel)
+                out.writeBoolean(result.usedDepthPro)
+                out.writeLong(result.depthProImageMs)
+                out.writeLong(result.depthProPatchMs)
+                out.writeLong(result.depthProDecoderMs)
+                out.writeInt(result.depthProBatchK)
                 out.writeBoolean(result.usedMlKit)
                 out.writeBoolean(result.usedEdgeSam)
                 out.writeLong(result.edgeSamMs)
+                out.writeLong(result.sam2EncoderMs)
+                out.writeLong(result.sam2DecoderMs)
                 out.writeUTF(result.edgeSamTelemetry)
+                out.writeUTF(result.peakMemoryReport)
                 val pos = result.positivePromptNorm
                 out.writeBoolean(pos != null)
                 if (pos != null) {
@@ -160,10 +168,18 @@ object PortraitCheckpointStore {
             val w = dIn.readInt()
             val h = dIn.readInt()
             val usedMono = dIn.readBoolean()
+            val usedDepthPro = dIn.readBoolean()
+            val dpImgMs = dIn.readLong()
+            val dpPatchMs = dIn.readLong()
+            val dpDecMs = dIn.readLong()
+            val dpBatchK = dIn.readInt()
             val usedMlKit = dIn.readBoolean()
-            val usedEdgeSam = dIn.readBoolean()
+            val usedSam2 = dIn.readBoolean()
             val edgeSamMs = dIn.readLong()
+            val sam2EncMs = dIn.readLong()
+            val sam2DecMs = dIn.readLong()
             val edgeSamTel = dIn.readUTF()
+            val peakMem = dIn.readUTF()
             val hasPos = dIn.readBoolean()
             val pos = if (hasPos) dIn.readFloat() to dIn.readFloat() else null
             val negCount = dIn.readInt().coerceIn(0, 8)
@@ -213,11 +229,19 @@ object PortraitCheckpointStore {
                 guidedFilterMs = guidedMs,
                 cocMs = cocMs,
                 backendLabel = backend,
-                usedEdgeSam = usedEdgeSam,
+                usedEdgeSam = usedSam2,
                 edgeSamMs = edgeSamMs,
                 edgeSamTelemetry = edgeSamTel,
                 positivePromptNorm = pos,
-                negativePromptsNorm = negs
+                negativePromptsNorm = negs,
+                usedDepthPro = usedDepthPro,
+                depthProImageMs = dpImgMs,
+                depthProPatchMs = dpPatchMs,
+                depthProDecoderMs = dpDecMs,
+                depthProBatchK = dpBatchK,
+                sam2EncoderMs = sam2EncMs,
+                sam2DecoderMs = sam2DecMs,
+                peakMemoryReport = peakMem
             )
         }
     }.getOrNull()

@@ -72,10 +72,13 @@ fun SettingsScreen(
     onUpdateClearChem: ((ClearChemConfig) -> ClearChemConfig) -> Unit,
     onResetClearChem: () -> Unit,
     modifier: Modifier = Modifier,
-    depthEngineStatus: String = "Neural (Depth Anything V2 Small Q8) · Checking...",
-    edgeSamStatus: String = "EdgeSAM 3x (ONNX) · Checking...",
+    depthEngineStatus: String = "Apple Depth Pro 1536px q4f16 · Checking...",
+    edgeSamStatus: String = "SAM 2.1 Hiera-Small · Checking...",
     gravityOrientationStatus: String = "TYPE_GRAVITY",
-    onOpenDiagnosticLab: (() -> Unit)? = null
+    onOpenDiagnosticLab: (() -> Unit)? = null,
+    onImportSubjectLut: (() -> Unit)? = null,
+    onImportBackgroundLut: (() -> Unit)? = null,
+    onResetLumoLuts: (() -> Unit)? = null
 ) {
     val colors = LocalVelaColors.current
     val typo = LocalVelaType.current
@@ -151,6 +154,18 @@ fun SettingsScreen(
                     selectedIndex = OutputResolution.entries.indexOf(settings.outputResolution),
                     onSelect = { idx ->
                         onUpdateSettings { s -> s.copy(outputResolution = OutputResolution.entries[idx]) }
+                    }
+                )
+                SettingsDivider()
+                SettingsPillSelectorRow(
+                    icon = VelaIcons.Aperture,
+                    iconBg = Color(0xFF5E5CE6),
+                    title = "Depth Quality Mode",
+                    subtitle = "Apple Depth Pro 1536px q4f16 (max precision) or Fast DA-V2 fallback",
+                    options = com.velaraw.camera.data.DepthQualityMode.entries.map { it.shortLabel },
+                    selectedIndex = com.velaraw.camera.data.DepthQualityMode.entries.indexOf(settings.depthQualityMode),
+                    onSelect = { idx ->
+                        onUpdateSettings { s -> s.copy(depthQualityMode = com.velaraw.camera.data.DepthQualityMode.entries[idx]) }
                     }
                 )
                 SettingsDivider()
@@ -254,6 +269,87 @@ fun SettingsScreen(
                 )
             }
 
+            // LUMO Color LUTs Section (SAF .cube import + intensity + reset)
+            SettingsSectionHeader("LUMO COLOR LUTS (.CUBE 3D)")
+            SettingsCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    SettingsIconBadge(VelaIcons.SparkGlass, Color(0xFFFF9F0A))
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        BasicText("Subject LUT (Skin & Subject)", style = typo.itemTitle.copy(color = colors.primaryText))
+                        BasicText(settings.lumoSubjectLutName, style = typo.itemSubtitle.copy(color = colors.secondaryText))
+                    }
+                    if (onImportSubjectLut != null) {
+                        LiquidGlassCapsule(
+                            darkChrome = colors.isDark,
+                            modifier = Modifier.springPressClickable(pressedScale = 0.93f, onClick = onImportSubjectLut)
+                        ) {
+                            BasicText(
+                                text = "Import .cube",
+                                style = typo.microTelemetry.copy(color = colors.primaryText),
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
+                            )
+                        }
+                    }
+                }
+                SettingsDivider()
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    SettingsIconBadge(VelaIcons.Aperture, Color(0xFF30B0C7))
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        BasicText("Background LUT (Hasselblad)", style = typo.itemTitle.copy(color = colors.primaryText))
+                        BasicText(settings.lumoBackgroundLutName, style = typo.itemSubtitle.copy(color = colors.secondaryText))
+                    }
+                    if (onImportBackgroundLut != null) {
+                        LiquidGlassCapsule(
+                            darkChrome = colors.isDark,
+                            modifier = Modifier.springPressClickable(pressedScale = 0.93f, onClick = onImportBackgroundLut)
+                        ) {
+                            BasicText(
+                                text = "Import .cube",
+                                style = typo.microTelemetry.copy(color = colors.primaryText),
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
+                            )
+                        }
+                    }
+                }
+                SettingsDivider()
+                SettingsSliderRow(
+                    icon = VelaIcons.Sliders,
+                    iconBg = Color(0xFF34C759),
+                    title = "LUT Intensity",
+                    valueLabel = "${(settings.lumoLutIntensity * 100).roundToInt()}%",
+                    subtitle = "Blend strength for Dual .cube 3D LUTs on LUMO portrait output",
+                    value = settings.lumoLutIntensity,
+                    valueRange = 0f..1f,
+                    onValueChange = { v -> onUpdateSettings { s -> s.copy(lumoLutIntensity = v) } }
+                )
+                if (onResetLumoLuts != null) {
+                    SettingsDivider()
+                    Box(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 11.dp),
+                        contentAlignment = Alignment.CenterEnd
+                    ) {
+                        LiquidGlassCapsule(
+                            darkChrome = colors.isDark,
+                            modifier = Modifier.springPressClickable(pressedScale = 0.93f, onClick = onResetLumoLuts)
+                        ) {
+                            BasicText(
+                                text = "Reset to Built-In LUMO LUTs",
+                                style = typo.microTelemetry.copy(color = colors.primaryText),
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
             // Hardware Readout Diagnostics Card
             SettingsCard {
                 Column(
@@ -278,7 +374,7 @@ fun SettingsScreen(
                     DiagnosticLine("Portrait Stream", diagnostics.portraitStreamClassLabel)
                     DiagnosticLine("Gravity Sensor", gravityOrientationStatus)
                     DiagnosticLine("Depth Engine", depthEngineStatus)
-                    DiagnosticLine("EdgeSAM Engine", edgeSamStatus)
+                    DiagnosticLine("SAM 2.1 Engine", edgeSamStatus)
                     if (onOpenDiagnosticLab != null) {
                         Spacer(modifier = Modifier.height(6.dp))
                         LiquidGlassCapsule(

@@ -12,10 +12,12 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import com.velaraw.camera.camera.BayerSuperResEngine
 import com.velaraw.camera.camera.CameraOrientation
+import com.velaraw.camera.color.CubeLutEngine
 import com.velaraw.camera.color.LumoColorEngine
 import com.velaraw.camera.data.CaptureJobState
 import com.velaraw.camera.data.CapturedPhoto
 import com.velaraw.camera.data.CompanionFormat
+import com.velaraw.camera.data.DepthQualityMode
 import com.velaraw.camera.data.FocalPreset
 import com.velaraw.camera.data.FormatMode
 import com.velaraw.camera.data.MediaStoreRepository
@@ -24,6 +26,7 @@ import com.velaraw.camera.data.RenderStageTimings
 import com.velaraw.camera.data.ResolutionClass
 import com.velaraw.camera.diagnostic.PortraitDiagnosticLab
 import com.velaraw.camera.portrait.BokehRenderer
+import com.velaraw.camera.portrait.OcclusionAwareBokehRenderer
 import com.velaraw.camera.portrait.PortraitDepthEngine
 import com.velaraw.camera.portrait.PortraitSuperResEngine
 import kotlinx.coroutines.CancellationException
@@ -62,9 +65,15 @@ class PortraitJobManager(
         val isPortrait: Boolean = true,
         val useRawMfsr: Boolean = true,
         val outputResolution: OutputResolution = OutputResolution.SUPER_RES_24MP,
+        val depthQualityMode: DepthQualityMode = DepthQualityMode.DEPTH_PRO_ULTRA,
         val formatMode: FormatMode = FormatMode.RAW_PLUS_LUMO,
         val saveFlatDng: Boolean = false,
         val isBacklitScene: Boolean = false,
+        val subjectLutPath: String? = null,
+        val subjectLutName: String = CubeLutEngine.DEFAULT_SUBJECT_LABEL,
+        val backgroundLutPath: String? = null,
+        val backgroundLutName: String = CubeLutEngine.DEFAULT_BACKGROUND_LABEL,
+        val lutIntensity: Float = 1.0f,
         val dngUri: Uri? = null,
         val dngSaved: Boolean = false,
         val dngSaveError: String? = null,
@@ -223,9 +232,15 @@ class PortraitJobManager(
         rawMetadata: BayerSuperResEngine.RawMetadata,
         isPortrait: Boolean,
         outputResolution: OutputResolution,
+        depthQualityMode: DepthQualityMode = DepthQualityMode.DEPTH_PRO_ULTRA,
         formatMode: FormatMode = FormatMode.RAW_PLUS_LUMO,
         saveFlatDng: Boolean = false,
         isBacklitScene: Boolean,
+        subjectLutPath: String? = null,
+        subjectLutName: String = CubeLutEngine.DEFAULT_SUBJECT_LABEL,
+        backgroundLutPath: String? = null,
+        backgroundLutName: String = CubeLutEngine.DEFAULT_BACKGROUND_LABEL,
+        lutIntensity: Float = 1.0f,
         dngUri: Uri?,
         dngSaved: Boolean = dngUri != null,
         dngSaveError: String? = null,
@@ -255,9 +270,15 @@ class PortraitJobManager(
             isPortrait = isPortrait,
             useRawMfsr = true,
             outputResolution = outputResolution,
+            depthQualityMode = depthQualityMode,
             formatMode = formatMode,
             saveFlatDng = saveFlatDng,
             isBacklitScene = isBacklitScene,
+            subjectLutPath = subjectLutPath,
+            subjectLutName = subjectLutName,
+            backgroundLutPath = backgroundLutPath,
+            backgroundLutName = backgroundLutName,
+            lutIntensity = lutIntensity.coerceIn(0f, 1f),
             dngUri = dngUri.takeIf { dngSaved },
             dngSaved = dngSaved && dngUri != null,
             dngSaveError = dngSaveError,
@@ -628,13 +649,18 @@ class PortraitJobManager(
                 rec.tapFocusNormX to rec.tapFocusNormY
             } else null
 
-            // CHECKPOINT 2 & 3: Depth Anything V2 + EdgeSAM 3x (or ML Kit fallback) + RGB Guided Filter
+            // CHECKPOINT 2 & 3: Apple Depth Pro Split (1536px q4f16) + Meta SAM 2.1 Hiera-Small (sequential disk-mmap)
             var depthResult = PortraitCheckpointStore.loadDepthAndMatte(context, jobId)
             val fastPreviewSrc = BayerSuperResEngine.decodeCropFromCheckpoint(mergedFile, header, cropRect, maxLongEdge = 960)
             var previewBokeh: Bitmap? = null
             try {
                 if (depthResult == null) {
-                    onProgress("Running Depth Anything V2 + EdgeSAM 3x...")
+                    val engineMsg = if (rec.depthQualityMode == DepthQualityMode.DEPTH_PRO_ULTRA) {
+                        "Running Depth Pro 1536px + SAM 2.1 Small..."
+                    } else {
+                        "Running Fast Depth + SAM 2.1 Small..."
+                    }
+                    onProgress(engineMsg)
                     depthResult = depthEngine.computeDepthMap(
                         source = fastPreviewSrc,
                         edgeRefinementStrength = rec.edgeRefinementStrength,
@@ -643,7 +669,9 @@ class PortraitJobManager(
                         tapFocusNorm = tapFocus,
                         rotationDegrees = 0, // Checkpoint already upright via single CameraOrientation pass!
                         cacheKey = jobId,
-                        depthInputLongEdge = budget.depthInputLongEdge
+                        depthInputLongEdge = budget.depthInputLongEdge,
+                        depthQualityMode = rec.depthQualityMode,
+                        workDir = PortraitCheckpointStore.jobDir(context, jobId)
                     )
                     PortraitCheckpointStore.saveDepthAndMatte(context, jobId, depthResult)
                 }
@@ -701,7 +729,16 @@ class PortraitJobManager(
                                 psfDeconvMs = psfDeconvMs,
                                 chromaDenoiseMs = chromaDenoiseMs,
                                 microContrastMs = microContrastMs,
-                                edgeSamMs = dr.edgeSamMs
+                                edgeSamMs = dr.edgeSamMs,
+                                depthProImageMs = dr.depthProImageMs,
+                                depthProPatchMs = dr.depthProPatchMs,
+                                depthProDecoderMs = dr.depthProDecoderMs,
+                                depthProBatchK = dr.depthProBatchK,
+                                sam2EncoderMs = dr.sam2EncoderMs,
+                                sam2DecoderMs = dr.sam2DecoderMs,
+                                peakMemoryReport = dr.peakMemoryReport,
+                                subjectLutName = rec.subjectLutName,
+                                backgroundLutName = rec.backgroundLutName
                             )
                         )
                     }
@@ -712,10 +749,10 @@ class PortraitJobManager(
                 if (!fastPreviewSrc.isRecycled) fastPreviewSrc.recycle()
             }
 
-            // Final tiled bokeh render + SINGLE-ALLOCATION dual finished portrait saves:
-            //   1. VELA_RAW_PORTRAIT_*.jpg  (neutral Lightroom-ready tone + EdgeSAM bokeh, Q98)
-            //   2. VELA_LUMO_PORTRAIT_*.jpg (in-place LUMO Hybrid RAW 2.0 grade, Q98)
-            onProgress("Rendering final ${rec.focalPreset.label} RAW + LUMO portraits...")
+            // Final tiled occlusion-aware bokeh + SINGLE-ALLOCATION dual finished portrait saves:
+            //   1. VELA_RAW_PORTRAIT_*.jpg  (neutral Lightroom-ready tone + occlusion bokeh, NO LUT)
+            //   2. VELA_LUMO_PORTRAIT_*.jpg (Stage A 48-zone WB + Dual .cube 3D LUTs ONLY, NO double-grade)
+            onProgress("Rendering final occlusion-aware bokeh & Dual .cube LUTs...")
             updateRecord(jobId) { it.copy(state = CaptureJobState.FINAL_SAVING) }
 
             val crispPortrait = BayerSuperResEngine.decodeCropFromCheckpoint(mergedFile, header, cropRect)
@@ -730,12 +767,12 @@ class PortraitJobManager(
                 }
 
                 val tBokeh0 = System.nanoTime()
-                finalBokeh = BokehRenderer.renderPortraitFullQuality(
+                finalBokeh = OcclusionAwareBokehRenderer.renderPortraitFullQuality(
                     sharpSource = crispPortrait,
                     depth = depthResult,
                     fStop = rec.aperture,
                     focalDepth = depthResult.focalDepth,
-                    maxBokehEdge = budget.maxBokehEdge
+                    maxBokehEdge = budget.maxBokehEdge.coerceAtMost(1536)
                 )
                 val bokehMs = ((System.nanoTime() - tBokeh0) / 1_000_000L).coerceAtLeast(1L)
 
@@ -768,6 +805,8 @@ class PortraitJobManager(
                 var lumoPortraitUri: Uri? = null
                 var lumoOutputInfo: String? = null
                 var lumoGradeMs = 0L
+                var resolvedSubjLutLabel = rec.subjectLutName
+                var resolvedBgLutLabel = rec.backgroundLutName
                 if (rec.formatMode != FormatMode.RAW_NEUTRAL) {
                     val tLumo0 = System.nanoTime()
                     val gradeTarget = if (finalBokeh.isMutable) {
@@ -778,13 +817,20 @@ class PortraitJobManager(
                         finalBokeh = copy
                         copy
                     }
-                    applyLumoGradingInPlace(
+                    val (subjLut, sLabel) = loadCubeLutWithFallback(rec.subjectLutPath, CubeLutEngine.DEFAULT_SUBJECT_ASSET, rec.subjectLutName)
+                    val (bgLut, bLabel) = loadCubeLutWithFallback(rec.backgroundLutPath, CubeLutEngine.DEFAULT_BACKGROUND_ASSET, rec.backgroundLutName)
+                    resolvedSubjLutLabel = sLabel
+                    resolvedBgLutLabel = bLabel
+
+                    applyDualCubeLutsInPlace(
                         target = gradeTarget,
                         wbGrid = resolvedWbGrid,
                         subjectMatte = depthResult.subjectMatte,
                         matteW = depthResult.width,
                         matteH = depthResult.height,
-                        isBacklitScene = rec.isBacklitScene
+                        subjectLut = subjLut,
+                        backgroundLut = bgLut,
+                        lutIntensity = rec.lutIntensity
                     )
                     lumoGradeMs = ((System.nanoTime() - tLumo0) / 1_000_000L).coerceAtLeast(1L)
 
@@ -836,7 +882,16 @@ class PortraitJobManager(
                     chromaDenoiseMs = chromaDenoiseMs,
                     microContrastMs = microContrastMs,
                     edgeSamMs = depthResult.edgeSamMs,
-                    lumoGradeMs = lumoGradeMs
+                    lumoGradeMs = lumoGradeMs,
+                    depthProImageMs = depthResult.depthProImageMs,
+                    depthProPatchMs = depthResult.depthProPatchMs,
+                    depthProDecoderMs = depthResult.depthProDecoderMs,
+                    depthProBatchK = depthResult.depthProBatchK,
+                    sam2EncoderMs = depthResult.sam2EncoderMs,
+                    sam2DecoderMs = depthResult.sam2DecoderMs,
+                    peakMemoryReport = depthResult.peakMemoryReport,
+                    subjectLutName = resolvedSubjLutLabel,
+                    backgroundLutName = resolvedBgLutLabel
                 )
 
                 val orientSummary = "${CameraOrientation.surfaceRotationLabel(rec.surfaceRotation)} · " +
@@ -859,7 +914,9 @@ class PortraitJobManager(
                     timings = timings,
                     wbGridTelemetry = wbTelemetryStr,
                     rawOutputInfo = rawOutputInfo,
-                    lumoOutputInfo = lumoOutputInfo
+                    lumoOutputInfo = lumoOutputInfo,
+                    subjectLutName = resolvedSubjLutLabel,
+                    backgroundLutName = resolvedBgLutLabel
                 )
 
                 updateRecord(jobId) {
@@ -916,13 +973,43 @@ class PortraitJobManager(
         }
     }
 
-    private fun applyLumoGradingInPlace(
+    private fun loadCubeLutWithFallback(
+        customFilePath: String?,
+        defaultAsset: String,
+        preferredLabel: String
+    ): Pair<CubeLutEngine.CubeLut3D, String> {
+        if (!customFilePath.isNullOrBlank()) {
+            val f = File(customFilePath)
+            if (f.exists() && f.length() > 32L) {
+                runCatching {
+                    f.inputStream().use { CubeLutEngine.parseCube(it, preferredLabel) }
+                }.onSuccess { return it to preferredLabel }
+            }
+        }
+        return runCatching {
+            context.assets.open(defaultAsset).use { CubeLutEngine.parseCube(it, defaultAsset) }
+        }.map { lut ->
+            val fallbackLabel = if (defaultAsset == CubeLutEngine.DEFAULT_SUBJECT_ASSET) {
+                CubeLutEngine.DEFAULT_SUBJECT_LABEL
+            } else {
+                CubeLutEngine.DEFAULT_BACKGROUND_LABEL
+            }
+            lut to fallbackLabel
+        }.getOrElse {
+            CubeLutEngine.createIdentityLut(17, "Identity Fallback") to "Identity Fallback"
+        }
+    }
+
+    /** Applies Stage A 48-zone residual WB + Dual `.cube` 3D LUTs ONLY (ZERO formula Stage B/C stacking). */
+    private fun applyDualCubeLutsInPlace(
         target: Bitmap,
         wbGrid: LumoColorEngine.SpatialWbGrid,
         subjectMatte: FloatArray?,
         matteW: Int,
         matteH: Int,
-        isBacklitScene: Boolean
+        subjectLut: CubeLutEngine.CubeLut3D,
+        backgroundLut: CubeLutEngine.CubeLut3D,
+        lutIntensity: Float
     ) {
         val w = target.width
         val h = target.height
@@ -932,7 +1019,7 @@ class PortraitJobManager(
         while (y < h) {
             val rows = (h - y).coerceAtMost(stripRows)
             target.getPixels(strip, 0, w, 0, y, w, rows)
-            LumoColorEngine.gradeArgbStripInPlace(
+            CubeLutEngine.applyDualLutsArgbStripInPlace(
                 argbStrip = strip,
                 width = w,
                 startY = y,
@@ -942,11 +1029,35 @@ class PortraitJobManager(
                 subjectMatte = subjectMatte,
                 matteW = matteW,
                 matteH = matteH,
-                isBacklitScene = isBacklitScene
+                subjectLut = subjectLut,
+                backgroundLut = backgroundLut,
+                lutIntensity = lutIntensity
             )
             target.setPixels(strip, 0, w, 0, y, w, rows)
             y += rows
         }
+    }
+
+    private fun applyLumoGradingInPlace(
+        target: Bitmap,
+        wbGrid: LumoColorEngine.SpatialWbGrid,
+        subjectMatte: FloatArray?,
+        matteW: Int,
+        matteH: Int,
+        isBacklitScene: Boolean
+    ) {
+        // Non-portrait Photo mode also uses the calibrated Dual .cube LUT (no formula double-grade).
+        val (bgLut, _) = loadCubeLutWithFallback(null, CubeLutEngine.DEFAULT_BACKGROUND_ASSET, CubeLutEngine.DEFAULT_BACKGROUND_LABEL)
+        applyDualCubeLutsInPlace(
+            target = target,
+            wbGrid = wbGrid,
+            subjectMatte = subjectMatte,
+            matteW = matteW,
+            matteH = matteH,
+            subjectLut = bgLut,
+            backgroundLut = bgLut,
+            lutIntensity = 1.0f
+        )
     }
 
     private suspend fun executeLegacyJpegFallbackJob(
@@ -1181,9 +1292,15 @@ class PortraitJobManager(
                     put("isPortrait", r.isPortrait)
                     put("useRawMfsr", r.useRawMfsr)
                     put("outputResolution", r.outputResolution.name)
+                    put("depthQualityMode", r.depthQualityMode.name)
                     put("formatMode", r.formatMode.name)
                     put("saveFlatDng", r.saveFlatDng)
                     put("isBacklitScene", r.isBacklitScene)
+                    r.subjectLutPath?.let { put("subjectLutPath", it) }
+                    put("subjectLutName", r.subjectLutName)
+                    r.backgroundLutPath?.let { put("backgroundLutPath", it) }
+                    put("backgroundLutName", r.backgroundLutName)
+                    put("lutIntensity", r.lutIntensity.toDouble())
                     r.dngUri?.let { put("dngUri", it.toString()) }
                     put("dngSaved", r.dngSaved)
                     r.dngSaveError?.let { put("dngSaveError", it) }
@@ -1248,6 +1365,7 @@ class PortraitJobManager(
             val focal = runCatching { FocalPreset.valueOf(o.optString("focalPreset", FocalPreset.PORTRAIT_3X.name)) }.getOrDefault(FocalPreset.PORTRAIT_3X)
             val fmt = runCatching { CompanionFormat.valueOf(o.optString("companionFormat", CompanionFormat.JPEG_100.name)) }.getOrDefault(CompanionFormat.JPEG_100)
             val outRes = runCatching { OutputResolution.valueOf(o.optString("outputResolution", OutputResolution.SUPER_RES_24MP.name)) }.getOrDefault(OutputResolution.SUPER_RES_24MP)
+            val dQuality = runCatching { DepthQualityMode.valueOf(o.optString("depthQualityMode", DepthQualityMode.DEPTH_PRO_ULTRA.name)) }.getOrDefault(DepthQualityMode.DEPTH_PRO_ULTRA)
             val fMode = runCatching { FormatMode.valueOf(o.optString("formatMode", FormatMode.RAW_PLUS_LUMO.name)) }.getOrDefault(FormatMode.RAW_PLUS_LUMO)
             val resClass = if (o.has("resolutionClass")) {
                 runCatching { ResolutionClass.valueOf(o.getString("resolutionClass")) }.getOrNull()
@@ -1263,9 +1381,15 @@ class PortraitJobManager(
                     isPortrait = o.optBoolean("isPortrait", true),
                     useRawMfsr = o.optBoolean("useRawMfsr", false),
                     outputResolution = outRes,
+                    depthQualityMode = dQuality,
                     formatMode = fMode,
                     saveFlatDng = o.optBoolean("saveFlatDng", false),
                     isBacklitScene = o.optBoolean("isBacklitScene", false),
+                    subjectLutPath = o.optString("subjectLutPath").takeIf { it.isNotBlank() },
+                    subjectLutName = o.optString("subjectLutName", CubeLutEngine.DEFAULT_SUBJECT_LABEL),
+                    backgroundLutPath = o.optString("backgroundLutPath").takeIf { it.isNotBlank() },
+                    backgroundLutName = o.optString("backgroundLutName", CubeLutEngine.DEFAULT_BACKGROUND_LABEL),
+                    lutIntensity = o.optDouble("lutIntensity", 1.0).toFloat().coerceIn(0f, 1f),
                     dngUri = parsedDngUri,
                     dngSaved = o.optBoolean("dngSaved", parsedDngUri != null),
                     dngSaveError = o.optString("dngSaveError").takeIf { it.isNotBlank() },

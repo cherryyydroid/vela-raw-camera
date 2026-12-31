@@ -5,6 +5,7 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.content.Context
 import android.graphics.Bitmap
+import com.velaraw.camera.ml.OnnxModelStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -178,9 +179,6 @@ class MonocularDepthEstimator(private val context: Context) {
         targetH: Int,
         longEdgeInput: Int = 350
     ): RelativeDepthMap? = withContext(Dispatchers.Default) {
-        val session = ensureSession() ?: return@withContext null
-        val env = ortEnv ?: return@withContext null
-
         val tPre0 = System.nanoTime()
         val srcW = uprightSource.width.coerceAtLeast(1)
         val srcH = uprightSource.height.coerceAtLeast(1)
@@ -216,59 +214,66 @@ class MonocularDepthEstimator(private val context: Context) {
         val shape = longArrayOf(1L, 3L, inH.toLong(), inW.toLong())
         val tInf0 = System.nanoTime()
 
-        synchronized(lock) {
-            val result = runCatching {
-                OnnxTensor.createTensor(env, FloatBuffer.wrap(inputArray), shape).use { inputTensor ->
-                    session.run(mapOf(inputName to inputTensor)).use { results ->
-                        val inferMs = ((System.nanoTime() - tInf0) / 1_000_000L).coerceAtLeast(1L)
-                        val tPost0 = System.nanoTime()
+        OnnxModelStore.globalCoordinator.runExclusiveSession {
+            val session = ensureSession() ?: return@runExclusiveSession null
+            val env = ortEnv ?: return@runExclusiveSession null
+            try {
+                val result = runCatching {
+                    OnnxTensor.createTensor(env, FloatBuffer.wrap(inputArray), shape).use { inputTensor ->
+                        session.run(mapOf(inputName to inputTensor)).use { results ->
+                            val inferMs = ((System.nanoTime() - tInf0) / 1_000_000L).coerceAtLeast(1L)
+                            val tPost0 = System.nanoTime()
 
-                        val outTensor = results.get(0) as? OnnxTensor ?: return@use null
-                        val outShape = outTensor.info.shape
-                        val outH = if (outShape.size >= 2) outShape[outShape.size - 2].toInt().coerceAtLeast(1) else inH
-                        val outW = if (outShape.size >= 1) outShape[outShape.size - 1].toInt().coerceAtLeast(1) else inW
+                            val outTensor = results.get(0) as? OnnxTensor ?: return@use null
+                            val outShape = outTensor.info.shape
+                            val outH = if (outShape.size >= 2) outShape[outShape.size - 2].toInt().coerceAtLeast(1) else inH
+                            val outW = if (outShape.size >= 1) outShape[outShape.size - 1].toInt().coerceAtLeast(1) else inW
 
-                        val fb = outTensor.floatBuffer
-                        fb.rewind()
-                        val rawCount = outW * outH
-                        if (fb.remaining() < rawCount) return@use null
-                        val rawDepth = FloatArray(rawCount)
-                        fb.get(rawDepth, 0, rawCount)
+                            val fb = outTensor.floatBuffer
+                            fb.rewind()
+                            val rawCount = outW * outH
+                            if (fb.remaining() < rawCount) return@use null
+                            val rawDepth = FloatArray(rawCount)
+                            fb.get(rawDepth, 0, rawCount)
 
-                        // Depth Anything V2 outputs inverse depth / disparity (higher = closer).
-                        val normalized = normalizePercentile2To98(rawDepth)
-                        val resized = if (outW == targetW && outH == targetH) {
-                            normalized
-                        } else {
-                            upsampleBilinear(normalized, outW, outH, targetW, targetH)
+                            // Depth Anything V2 outputs inverse depth / disparity (higher = closer).
+                            val normalized = normalizePercentile2To98(rawDepth)
+                            val resized = if (outW == targetW && outH == targetH) {
+                                normalized
+                            } else {
+                                upsampleBilinear(normalized, outW, outH, targetW, targetH)
+                            }
+                            val postMs = ((System.nanoTime() - tPost0) / 1_000_000L).coerceAtLeast(0L)
+                            val totalMs = preprocessMs + inferMs + postMs
+                            _status.value = EngineStatus(
+                                isNeuralActive = true,
+                                detail = "Active ($backendLabel, ${inferMs}ms inf / ${totalMs}ms tot)",
+                                backendLabel = backendLabel
+                            )
+                            RelativeDepthMap(
+                                values = resized,
+                                width = targetW,
+                                height = targetH,
+                                inferenceMs = inferMs,
+                                preprocessMs = preprocessMs,
+                                postprocessMs = postMs,
+                                backendLabel = backendLabel
+                            )
                         }
-                        val postMs = ((System.nanoTime() - tPost0) / 1_000_000L).coerceAtLeast(0L)
-                        val totalMs = preprocessMs + inferMs + postMs
-                        _status.value = EngineStatus(
-                            isNeuralActive = true,
-                            detail = "Active ($backendLabel, ${inferMs}ms inf / ${totalMs}ms tot)",
-                            backendLabel = backendLabel
-                        )
-                        RelativeDepthMap(
-                            values = resized,
-                            width = targetW,
-                            height = targetH,
-                            inferenceMs = inferMs,
-                            preprocessMs = preprocessMs,
-                            postprocessMs = postMs,
-                            backendLabel = backendLabel
-                        )
                     }
                 }
-            }
-            result.getOrElse { err ->
-                val msg = err.message?.take(48) ?: err.javaClass.simpleName
-                _status.value = EngineStatus(
-                    isNeuralActive = false,
-                    detail = "Inference error: $msg",
-                    backendLabel = backendLabel
-                )
-                null
+                result.getOrElse { err ->
+                    val msg = err.message?.take(48) ?: err.javaClass.simpleName
+                    _status.value = EngineStatus(
+                        isNeuralActive = false,
+                        detail = "Inference error: $msg",
+                        backendLabel = backendLabel
+                    )
+                    null
+                }
+            } finally {
+                // Close immediately so at most 1 ONNX session is ever live across the whole app.
+                close()
             }
         }
     }

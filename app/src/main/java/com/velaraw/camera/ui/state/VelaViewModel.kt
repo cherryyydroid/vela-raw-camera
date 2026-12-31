@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -15,6 +16,7 @@ import com.velaraw.camera.camera.FocusCoordinateMapper
 import com.velaraw.camera.camera.MultiFrameBurstMerger
 import com.velaraw.camera.camera.RawCaptureProcessor
 import com.velaraw.camera.camera.VelaCameraEngine
+import com.velaraw.camera.color.CubeLutEngine
 import com.velaraw.camera.data.AspectRatioMode
 import com.velaraw.camera.data.AtmosphericPalette
 import com.velaraw.camera.data.CaptureJobState
@@ -30,6 +32,7 @@ import com.velaraw.camera.data.ResolutionClass
 import com.velaraw.camera.data.SensorDiagnostics
 import com.velaraw.camera.data.VelaSettings
 import com.velaraw.camera.pipeline.PortraitJobManager
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -105,17 +108,28 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
     private val _atmospherePalette = MutableStateFlow(AtmosphericPalette())
     val atmospherePalette: StateFlow<AtmosphericPalette> = _atmospherePalette.asStateFlow()
 
-    private val _depthEngineTelemetry = MutableStateFlow("Neural (Depth Anything V2 Small Q8) · Checking...")
+    private val _depthEngineTelemetry = MutableStateFlow("Apple Depth Pro 1536px q4f16 · Checking...")
     val depthEngineTelemetry: StateFlow<String> = _depthEngineTelemetry.asStateFlow()
 
-    private val _edgeSamTelemetry = MutableStateFlow("EdgeSAM 3x (ONNX) · Checking...")
+    private val _edgeSamTelemetry = MutableStateFlow("SAM 2.1 Hiera-Small · Checking...")
     val edgeSamTelemetry: StateFlow<String> = _edgeSamTelemetry.asStateFlow()
 
     init {
         refreshLatestPhoto()
         viewModelScope.launch {
+            depthEngine.depthProStatus?.collect { status ->
+                if (settings.value.depthQualityMode == com.velaraw.camera.data.DepthQualityMode.DEPTH_PRO_ULTRA) {
+                    _depthEngineTelemetry.value = status.formatTelemetry()
+                }
+            }
+        }
+        viewModelScope.launch {
             depthEngine.modelStatus?.collect { status ->
-                _depthEngineTelemetry.value = status.formatTelemetry()
+                if (settings.value.depthQualityMode == com.velaraw.camera.data.DepthQualityMode.FAST_DEPTH_DAV2 ||
+                    depthEngine.depthProStatus?.value?.isActive != true
+                ) {
+                    _depthEngineTelemetry.value = status.formatTelemetry()
+                }
             }
         }
         viewModelScope.launch {
@@ -319,6 +333,90 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
         settingsRepo.resetClearChem()
     }
 
+    fun importCustomCubeLut(context: Context, uri: Uri, isSubject: Boolean) {
+        val appCtx = context.applicationContext
+        val kindLabel = if (isSubject) "Subject" else "Background"
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            val displayName = runCatching {
+                appCtx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }
+            }.getOrNull()?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "custom.cube"
+
+            val lutDir = File(appCtx.filesDir, "luts").apply { mkdirs() }
+            val targetName = if (isSubject) "subject_custom.cube" else "background_custom.cube"
+            val tmpFile = File(lutDir, "$targetName.tmp")
+            val targetFile = File(lutDir, targetName)
+            val maxBytes = 40L * 1024L * 1024L
+
+            val result = runCatching {
+                val input = appCtx.contentResolver.openInputStream(uri)
+                    ?: error("Unable to read selected .cube file")
+                input.use { src ->
+                    tmpFile.outputStream().use { dst ->
+                        val buf = ByteArray(64 * 1024)
+                        var copied = 0L
+                        while (true) {
+                            val r = src.read(buf)
+                            if (r < 0) break
+                            copied += r
+                            require(copied <= maxBytes) { "LUT file exceeds 40 MB safety limit" }
+                            dst.write(buf, 0, r)
+                        }
+                        dst.fd.sync()
+                    }
+                }
+                val parsed = tmpFile.inputStream().use { CubeLutEngine.parseCube(it, fallbackTitle = displayName) }
+                if (targetFile.exists()) targetFile.delete()
+                check(tmpFile.renameTo(targetFile)) { "Failed to persist custom LUT" }
+                parsed
+            }
+
+            withContext(Dispatchers.Main) {
+                result.onSuccess { lut ->
+                    val label = "$displayName (${lut.size}³)"
+                    settingsRepo.update { s ->
+                        if (isSubject) {
+                            s.copy(lumoSubjectLutPath = targetFile.absolutePath, lumoSubjectLutName = label)
+                        } else {
+                            s.copy(lumoBackgroundLutPath = targetFile.absolutePath, lumoBackgroundLutName = label)
+                        }
+                    }
+                    Toast.makeText(appCtx, "Imported $kindLabel LUT: $label", Toast.LENGTH_SHORT).show()
+                }.onFailure { err ->
+                    runCatching { tmpFile.delete() }
+                    Toast.makeText(
+                        appCtx,
+                        "Invalid .cube LUT: ${err.message?.take(64) ?: err.javaClass.simpleName}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+    }
+
+    fun resetLumoLuts() {
+        val lutDir = File(app.filesDir, "luts")
+        runCatching { File(lutDir, "subject_custom.cube").delete() }
+        runCatching { File(lutDir, "background_custom.cube").delete() }
+        settingsRepo.update { s ->
+            s.copy(
+                lumoSubjectLutPath = null,
+                lumoSubjectLutName = CubeLutEngine.DEFAULT_SUBJECT_LABEL,
+                lumoBackgroundLutPath = null,
+                lumoBackgroundLutName = CubeLutEngine.DEFAULT_BACKGROUND_LABEL,
+                lumoLutIntensity = 1.0f
+            )
+        }
+        Toast.makeText(app, "Restored built-in LUMO Dual .cube LUTs", Toast.LENGTH_SHORT).show()
+    }
+
     fun clearError() {
         cameraEngine.clearError()
     }
@@ -443,9 +541,15 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                         rawMetadata = output.rawMetadata,
                         isPortrait = isPortrait,
                         outputResolution = targetRes,
+                        depthQualityMode = s.depthQualityMode,
                         formatMode = format,
                         saveFlatDng = saveFlatDng,
                         isBacklitScene = isBacklit,
+                        subjectLutPath = s.lumoSubjectLutPath,
+                        subjectLutName = s.lumoSubjectLutName,
+                        backgroundLutPath = s.lumoBackgroundLutPath,
+                        backgroundLutName = s.lumoBackgroundLutName,
+                        lutIntensity = s.lumoLutIntensity,
                         dngUri = savedDngUri,
                         dngSaved = dngSaved,
                         dngSaveError = dngSaveError,

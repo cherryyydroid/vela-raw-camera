@@ -81,6 +81,14 @@ enum class OutputResolution(
 }
 
 /**
+ * Selectable neural depth engine: Apple Depth Pro Split Mobile (1536px q4f16) or Fast DA-V2 fallback.
+ */
+enum class DepthQualityMode(val label: String, val shortLabel: String) {
+    DEPTH_PRO_ULTRA("Apple Depth Pro Ultra (1536px)", "Depth Pro"),
+    FAST_DEPTH_DAV2("Fast Depth (DA-V2)", "Fast DA-V2")
+}
+
+/**
  * Real-time customizable Clear Chem Liquid Glass settings.
  */
 data class ClearChemConfig(
@@ -101,6 +109,7 @@ data class ClearChemConfig(
 data class VelaSettings(
     val prioritize64Mp: Boolean = true,
     val outputResolution: OutputResolution = OutputResolution.SUPER_RES_24MP,
+    val depthQualityMode: DepthQualityMode = DepthQualityMode.DEPTH_PRO_ULTRA,
     val dualSaveRawAndNeutral: Boolean = true,
     val multiFrameDetailMerge: Boolean = true,
     val shutterFloor: ShutterFloor = ShutterFloor.FLOOR_1_20,
@@ -114,6 +123,11 @@ data class VelaSettings(
     val edgeRefinementStrength: Float = 0.78f,
     val saveDepthMap: Boolean = false,
     val saveFlatDng: Boolean = false,
+    val lumoSubjectLutPath: String? = null,
+    val lumoSubjectLutName: String = "LUMO Subject HNCS (Built-in)",
+    val lumoBackgroundLutPath: String? = null,
+    val lumoBackgroundLutName: String = "Hasselblad Background (Built-in)",
+    val lumoLutIntensity: Float = 1.0f,
     val clearChem: ClearChemConfig = ClearChemConfig()
 )
 
@@ -222,7 +236,16 @@ data class RenderStageTimings(
     val chromaDenoiseMs: Long = 0L,
     val microContrastMs: Long = 0L,
     val edgeSamMs: Long = 0L,
-    val lumoGradeMs: Long = 0L
+    val lumoGradeMs: Long = 0L,
+    val depthProImageMs: Long = 0L,
+    val depthProPatchMs: Long = 0L,
+    val depthProDecoderMs: Long = 0L,
+    val depthProBatchK: Int = 0,
+    val sam2EncoderMs: Long = 0L,
+    val sam2DecoderMs: Long = 0L,
+    val peakMemoryReport: String = "",
+    val subjectLutName: String = "",
+    val backgroundLutName: String = ""
 )
 
 /**

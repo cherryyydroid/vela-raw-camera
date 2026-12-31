@@ -66,6 +66,18 @@ class MainActivity : ComponentActivity() {
                 hasCameraPermission = granted
             }
 
+            val subjectLutLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenDocument()
+            ) { uri ->
+                if (uri != null) viewModel.importCustomCubeLut(this@MainActivity, uri, isSubject = true)
+            }
+
+            val backgroundLutLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenDocument()
+            ) { uri ->
+                if (uri != null) viewModel.importCustomCubeLut(this@MainActivity, uri, isSubject = false)
+            }
+
             VelaRawTheme(
                 clearChem = settings.clearChem,
                 atmosphere = atmosphere
@@ -142,6 +154,9 @@ class MainActivity : ComponentActivity() {
                                     edgeSamStatus = edgeSamStatus,
                                     gravityOrientationStatus = viewModel.getGravityOrientationTelemetry(),
                                     onOpenDiagnosticLab = { viewModel.navigateTo(AppScreen.DIAGNOSTIC_LAB) },
+                                    onImportSubjectLut = { subjectLutLauncher.launch(arrayOf("*/*")) },
+                                    onImportBackgroundLut = { backgroundLutLauncher.launch(arrayOf("*/*")) },
+                                    onResetLumoLuts = { viewModel.resetLumoLuts() },
                                     onBack = { viewModel.navigateTo(AppScreen.CAMERA) },
                                     onUpdateSettings = { viewModel.updateSettings(it) },
                                     onUpdateClearChem = { viewModel.updateClearChem(it) },

@@ -131,7 +131,7 @@ fun DiagnosticLabScreen(
                         style = typo.displayTitle.copy(color = colors.primaryText)
                     )
                     BasicText(
-                        text = "HDR+ · EdgeSAM · 48-Zone LUMO · 1:1 crops",
+                        text = "Depth Pro · SAM 2.1 · Dual .cube LUTs · 1:1",
                         style = typo.itemSubtitle.copy(color = colors.secondaryText)
                     )
                 }
@@ -153,7 +153,7 @@ fun DiagnosticLabScreen(
                             style = typo.itemTitle.copy(color = colors.primaryText)
                         )
                         BasicText(
-                            text = "Shoot one photo in 3x PORTRAIT mode to inspect all 9 depth/EdgeSAM layers, 48-zone WB telemetry, legacy A/B bokeh, exact timings, and 100%–300% zoom crops.",
+                            text = "Shoot one photo in 3x PORTRAIT mode to inspect Depth Pro 1536px / SAM 2.1 Small layers, peak RAM MB, active .cube LUTs, legacy A/B bokeh, and 100%–300% zoom crops.",
                             style = typo.itemSubtitle.copy(
                                 color = colors.secondaryText,
                                 textAlign = TextAlign.Center
@@ -289,7 +289,7 @@ fun DiagnosticLabScreen(
                             )
                             if (showPromptOverlay) {
                                 Canvas(modifier = Modifier.fillMaxSize()) {
-                                    // Green crosshair = EdgeSAM positive prompt (label = 1)
+                                    // Green crosshair = SAM 2.1 positive prompt (label = 1)
                                     snap.positivePromptNorm?.let { (px, py) ->
                                         val cx = px * size.width
                                         val cy = py * size.height
@@ -297,7 +297,7 @@ fun DiagnosticLabScreen(
                                         drawLine(Color(0xFF34C759), Offset(cx - 22f, cy), Offset(cx + 22f, cy), strokeWidth = 3f)
                                         drawLine(Color(0xFF34C759), Offset(cx, cy - 22f), Offset(cx, cy + 22f), strokeWidth = 3f)
                                     }
-                                    // Red rings = Depth Anything V2 negative background prompts (label = 0)
+                                    // Red rings = Depth Pro negative background prompts (label = 0)
                                     snap.negativePromptsNorm.forEach { (nx, ny) ->
                                         val bx = nx * size.width
                                         val by = ny * size.height
@@ -318,7 +318,7 @@ fun DiagnosticLabScreen(
                         }
                     }
                     val overlayHint = if (!compareLegacyAb && (selectedView == LayerView.ORIGINAL || selectedView == LayerView.ALPHA_MATTE) && snap.positivePromptNorm != null) {
-                        " · Green=EdgeSAM tap (+1), Red=Depth bg (-0)"
+                        " · Green=SAM 2.1 tap (+1), Red=Depth bg (-0)"
                     } else ""
                     BasicText(
                         text = if (compareLegacyAb) {
@@ -332,20 +332,21 @@ fun DiagnosticLabScreen(
                 }
             }
 
-            // Honest Resolution, EdgeSAM, 48-Zone WB & Output Audit Card
+            // Honest Resolution, SAM 2.1, Depth Pro, 48-Zone WB, Dual .cube LUT & Output Audit Card
+            val t = snap.timings
             LiquidGlassSurface(
                 shape = RoundedCornerShape(22.dp),
                 darkChrome = colors.isDark,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    BasicText("RESOLUTION, EDGESAM & LUMO AUDIT", style = typo.sectionHeader.copy(color = colors.sectionHeaderText))
+                    BasicText("DEPTH PRO, SAM 2.1 & DUAL LUT AUDIT", style = typo.sectionHeader.copy(color = colors.sectionHeaderText))
                     LabRow("Classification", snap.resolutionClass.badge)
                     LabRow("Source Stream", snap.sourceResolutionLabel)
                     LabRow("Output Canvas", snap.outputResolutionLabel)
                     LabRow(
                         "HDR+ Burst Frames",
-                        "${snap.timings.framesMerged.coerceAtLeast(snap.framesMerged)} normal + ${snap.timings.hdrShortFramesMerged} short merged / ${snap.timings.framesRejected} rejected"
+                        "${t.framesMerged.coerceAtLeast(snap.framesMerged)} normal + ${t.hdrShortFramesMerged} short merged / ${t.framesRejected} rejected"
                     )
                     if (snap.fallbackReason != null) {
                         LabRow("SR Fallback", snap.fallbackReason)
@@ -354,18 +355,22 @@ fun DiagnosticLabScreen(
                     LabRow("Aperture", "Used ${ApertureStops.format(snap.appliedAperture)} · Rec ${ApertureStops.format(snap.recommendedAperture)}")
                     LabRow("Gravity Lock", snap.orientationSummary)
                     LabRow("Depth Engine", snap.depthEngineTelemetry)
-                    LabRow("EdgeSAM Engine", snap.edgeSamTelemetry)
+                    LabRow("Segmentation Engine", snap.edgeSamTelemetry)
                     snap.positivePromptNorm?.let { (px, py) ->
                         LabRow("Tap Prompt (+1)", String.format(java.util.Locale.US, "(%.3f, %.3f) · %d bg (-0)", px, py, snap.negativePromptsNorm.size))
                     }
+                    if (snap.peakMemoryReport.isNotBlank()) {
+                        LabRow("Peak RAM / Phase", snap.peakMemoryReport)
+                    }
                     LabRow("48-Zone WB Grid", snap.wbGridTelemetry)
+                    LabRow("Subject .cube LUT", snap.subjectLutName.ifBlank { t.subjectLutName }.ifBlank { "Built-in HNCS" })
+                    LabRow("Background .cube LUT", snap.backgroundLutName.ifBlank { t.backgroundLutName }.ifBlank { "Built-in Hasselblad" })
                     snap.rawOutputInfo?.let { LabRow("RAW Portrait", it) }
                     snap.lumoOutputInfo?.let { LabRow("LUMO Portrait", it) }
                 }
             }
 
             // Performance Breakdown Card
-            val t = snap.timings
             LiquidGlassSurface(
                 shape = RoundedCornerShape(22.dp),
                 darkChrome = colors.isDark,
@@ -380,13 +385,23 @@ fun DiagnosticLabScreen(
                     LabRow("PSF Deconvolution", "${t.psfDeconvMs} ms")
                     LabRow("YCbCr Chroma Denoise", "${t.chromaDenoiseMs} ms")
                     LabRow("Dual-Scale Micro-Contrast", "${t.microContrastMs} ms")
-                    LabRow("Depth Inference (${t.depthBackendLabel})", "${t.depthInferenceMs} ms")
-                    LabRow("EdgeSAM 3x Inference", "${t.edgeSamMs} ms")
-                    LabRow("ML Kit Fallback Seg", "${t.segmentationMs} ms")
+                    if (t.depthProImageMs > 0L || t.depthProPatchMs > 0L) {
+                        LabRow("Depth Pro image.onnx", "${t.depthProImageMs} ms")
+                        LabRow("Depth Pro patch.onnx (K=${t.depthProBatchK})", "${t.depthProPatchMs} ms")
+                        LabRow("Depth Pro decoder.onnx", "${t.depthProDecoderMs} ms")
+                    } else {
+                        LabRow("Depth Inference (${t.depthBackendLabel})", "${t.depthInferenceMs} ms")
+                    }
+                    if (t.sam2EncoderMs > 0L || t.sam2DecoderMs > 0L) {
+                        LabRow("SAM 2.1 encoder.onnx", "${t.sam2EncoderMs} ms")
+                        LabRow("SAM 2.1 decoder.onnx", "${t.sam2DecoderMs} ms")
+                    } else {
+                        LabRow("ML Kit Fallback Seg", "${t.segmentationMs} ms")
+                    }
                     LabRow("RGB Guided Filter", "${t.guidedFilterMs} ms")
                     LabRow("CoC Computation", "${t.cocMs} ms")
-                    LabRow("Bokeh Pyramid Render", "${t.bokehRenderMs} ms")
-                    LabRow("LUMO Dual-Curve Grade", "${t.lumoGradeMs} ms")
+                    LabRow("Occlusion-Aware Bokeh", "${t.bokehRenderMs} ms")
+                    LabRow("Dual .cube LUT Grade", "${t.lumoGradeMs} ms")
                     LabRow("Encode & Verified Save", "${t.encodeAndSaveMs} ms")
                     LabRow("Total Final Wall Time", String.format(java.util.Locale.US, "%.2f s", t.totalFinalMs / 1000f))
                     LabRow("Thermal State", t.thermalStatusLabel)
