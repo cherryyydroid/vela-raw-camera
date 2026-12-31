@@ -73,6 +73,7 @@ fun SettingsScreen(
     onResetClearChem: () -> Unit,
     modifier: Modifier = Modifier,
     depthEngineStatus: String = "Neural (Depth Anything V2 Small Q8) · Checking...",
+    edgeSamStatus: String = "EdgeSAM 3x (ONNX) · Checking...",
     gravityOrientationStatus: String = "TYPE_GRAVITY",
     onOpenDiagnosticLab: (() -> Unit)? = null
 ) {
@@ -145,7 +146,7 @@ fun SettingsScreen(
                     icon = VelaIcons.RawSensor,
                     iconBg = Color(0xFF0A84FF),
                     title = "Output Resolution (Bayer MFSR)",
-                    subtitle = "16MP native RAW burst merged via Sabre-style pre-demosaic drizzle before crop",
+                    subtitle = "16MP native RAW burst merged via Deep HDR+ Bayer drizzle before crop",
                     options = OutputResolution.entries.map { it.shortLabel },
                     selectedIndex = OutputResolution.entries.indexOf(settings.outputResolution),
                     onSelect = { idx ->
@@ -165,17 +166,17 @@ fun SettingsScreen(
                 SettingsToggleRow(
                     icon = VelaIcons.Aperture,
                     iconBg = Color(0xFF34C759),
-                    title = "Dual-Save (RAW + Neutral)",
-                    subtitle = "Always write linear .dng plus flat companion to DCIM/VelaRaw",
-                    checked = settings.dualSaveRawAndNeutral,
-                    onCheckedChange = { onUpdateSettings { s -> s.copy(dualSaveRawAndNeutral = it) } }
+                    title = "Save Flat DNG",
+                    subtitle = "Off by default — saves dual finished 24MP RAW + LUMO JPEGs without DNG overhead",
+                    checked = settings.saveFlatDng,
+                    onCheckedChange = { onUpdateSettings { s -> s.copy(saveFlatDng = it) } }
                 )
                 SettingsDivider()
                 SettingsToggleRow(
                     icon = VelaIcons.SparkGlass,
                     iconBg = Color(0xFF5856D6),
                     title = "Multi-Frame Detail Merge",
-                    subtitle = "6–8 frame RAW_SENSOR burst with Huber/Wiener motion rejection",
+                    subtitle = "8–10 normal + 2 short (-1.5 EV) RAW burst with PSF deconvolution & chroma denoise",
                     checked = settings.multiFrameDetailMerge,
                     onCheckedChange = { onUpdateSettings { s -> s.copy(multiFrameDetailMerge = it) } }
                 )
@@ -207,8 +208,8 @@ fun SettingsScreen(
                 SettingsPillSelectorRow(
                     icon = VelaIcons.RawSensor,
                     iconBg = Color(0xFF64748B),
-                    title = "Neutral Companion Format",
-                    subtitle = "Quality-100 sRGB JPEG carries EXIF; PNG is lossless",
+                    title = "Portrait & Companion Format",
+                    subtitle = "High-bitrate sRGB JPEG (Q98) carries EXIF; PNG is lossless",
                     options = CompanionFormat.entries.map { it.label },
                     selectedIndex = CompanionFormat.entries.indexOf(settings.companionFormat),
                     onSelect = { idx ->
@@ -277,6 +278,7 @@ fun SettingsScreen(
                     DiagnosticLine("Portrait Stream", diagnostics.portraitStreamClassLabel)
                     DiagnosticLine("Gravity Sensor", gravityOrientationStatus)
                     DiagnosticLine("Depth Engine", depthEngineStatus)
+                    DiagnosticLine("EdgeSAM Engine", edgeSamStatus)
                     if (onOpenDiagnosticLab != null) {
                         Spacer(modifier = Modifier.height(6.dp))
                         LiquidGlassCapsule(

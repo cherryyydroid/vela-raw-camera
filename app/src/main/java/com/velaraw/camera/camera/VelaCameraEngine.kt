@@ -62,7 +62,8 @@ import kotlin.math.abs
  *
  * Manages:
  * - Full-sensor preview stream + lightweight YUV analysis stream (histogram, zebra, peaking, sky/face AE)
- * - Direct full-native 16.0MP (4624×3468) RAW_SENSOR burst capture (up to 8 frames streamed to disk)
+ * - Direct full-native 16.0MP (4624×3468) RAW_SENSOR HDR+ burst capture (up to 12 frames streamed to disk:
+ *   normal subject-metered frames + short -1.5 EV highlight-protection frames)
  *   for Sabre-style Bayer MFSR (16MP/24MP/32MP); largest 4:3 JPEG fallback only if RAW fails
  * - Face-weighted backlit exposure engine & atomic capture-time gravity orientation lock via [CameraOrientation]
  */
@@ -128,7 +129,7 @@ class VelaCameraEngine(private val context: Context) {
     private var activePortraitPhysicalId: String? = null
 
     private var currentCaptureMode: CaptureMode = CaptureMode.PHOTO
-    private var currentFormatMode: FormatMode = FormatMode.RAW_PLUS_NEUTRAL
+    private var currentFormatMode: FormatMode = FormatMode.RAW_PLUS_LUMO
     private var currentFocalPreset: FocalPreset = FocalPreset.WIDE_1X
     private var currentFlashMode: FlashMode = FlashMode.OFF
     private var currentShutterFloor: ShutterFloor = ShutterFloor.FLOOR_1_20
@@ -383,14 +384,15 @@ class VelaCameraEngine(private val context: Context) {
     }
 
     /**
-     * Executes a pure stills capture directly from full-native 16.0MP RAW_SENSOR (6–8 frames for
-     * Sabre-style Bayer MFSR spooled to [spoolDir]), falling back to largest 4:3 JPEG only if RAW
-     * is unavailable or session configuration required fallback.
+     * Executes a pure stills capture directly from full-native 16.0MP RAW_SENSOR (up to 12 frames
+     * for Deep HDR+ Sabre-style Bayer MFSR spooled to [spoolDir]), falling back to largest 4:3 JPEG
+     * only if RAW is unavailable or session configuration required fallback.
      */
     suspend fun captureStill(
         wantRaw: Boolean,
         wantNeutral: Boolean,
         burstCount: Int,
+        hdrShortFrameCount: Int = 0,
         spoolDir: File? = null,
         dngWriter: (suspend (Image, CameraCharacteristics, TotalCaptureResult, Int) -> MediaStoreRepository.SaveResult)? = null
     ): StillCaptureOutput? {
@@ -410,7 +412,11 @@ class VelaCameraEngine(private val context: Context) {
 
         val useRaw = (wantRaw || sessionUsingRawPrimary) && rawReader != null && p.diagnostics.supportsRaw
         val useJpeg = (!useRaw || (wantNeutral && jpegReader != null && !sessionUsingRawPrimary)) && jpegReader != null
-        val safeBurst = burstCount.coerceIn(1, 8)
+        val safeBurst = burstCount.coerceIn(1, 12)
+        val safeShort = if (useRaw && safeBurst > 1) {
+            hdrShortFrameCount.coerceIn(0, (safeBurst - 1).coerceAtMost(2))
+        } else 0
+        val normalCount = (safeBurst - safeShort).coerceAtLeast(1)
 
         val isPortraitSession = sessionUsesPortraitStream && currentCaptureMode == CaptureMode.PORTRAIT_3X
         val portraitNative64 = isPortraitSession && CameraCapabilities.isNative64MpClass(activeRawSize ?: activeJpegSize)
@@ -446,6 +452,15 @@ class VelaCameraEngine(private val context: Context) {
                 )
             }
 
+            // Compute -1.5 EV (~0.3535x shutter) highlight-protection exposure for trailing HDR+ frames.
+            val shortExposureNs = (decision.exposureTimeNs * 0.3535f).toLong()
+                .coerceIn(p.diagnostics.minExposureNs, decision.exposureTimeNs)
+            val actualShortExposureRatio = if (p.diagnostics.supportsManualSensor && decision.exposureTimeNs > 0L) {
+                (shortExposureNs.toFloat() / decision.exposureTimeNs.toFloat()).coerceIn(0.15f, 0.90f)
+            } else {
+                0.3535f
+            }
+
             spoolDir?.mkdirs()
             val rawDone = CompletableDeferred<Unit>()
             val jpegDone = CompletableDeferred<Unit>()
@@ -474,7 +489,9 @@ class VelaCameraEngine(private val context: Context) {
             if (!useRaw) rawDone.complete(Unit)
             if (!useJpeg) jpegDone.complete(Unit)
 
-            val requests = (0 until safeBurst).map {
+            var computedAeShortRatio = actualShortExposureRatio
+            val requests = (0 until safeBurst).map { reqIdx ->
+                val isShortFrame = reqIdx >= normalCount
                 device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                     if (useRaw) addTarget(rawReader!!.surface)
                     if (useJpeg) addTarget(jpegReader!!.surface)
@@ -502,21 +519,33 @@ class VelaCameraEngine(private val context: Context) {
 
                     // Direct low-ISO / motion-aware shutter control when manual sensor is available.
                     if (p.diagnostics.supportsManualSensor) {
+                        val frameExpNs = if (isShortFrame) shortExposureNs else decision.exposureTimeNs
                         set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
                         set(CaptureRequest.SENSOR_SENSITIVITY, decision.iso)
-                        set(CaptureRequest.SENSOR_EXPOSURE_TIME, decision.exposureTimeNs)
+                        set(CaptureRequest.SENSOR_EXPOSURE_TIME, frameExpNs)
                         set(
                             CaptureRequest.SENSOR_FRAME_DURATION,
-                            decision.exposureTimeNs.coerceAtLeast(33_333_333L)
+                            frameExpNs.coerceAtLeast(33_333_333L)
                         )
                     } else {
                         val guardSteps = if (autoHighlightAllowed && p.diagnostics.evStepFloat > 0f) {
                             kotlin.math.round(smartHighlightEv / p.diagnostics.evStepFloat).toInt()
                         } else 0
-                        val targetEvSteps = (currentManual.evBiasSteps + guardSteps).coerceIn(
+                        val normalEvSteps = (currentManual.evBiasSteps + guardSteps).coerceIn(
                             p.diagnostics.evRangeSteps.first,
                             p.diagnostics.evRangeSteps.last
                         )
+                        val shortBiasSteps = if (isShortFrame && p.diagnostics.evStepFloat > 0f) {
+                            kotlin.math.round(-1.5f / p.diagnostics.evStepFloat).toInt()
+                        } else 0
+                        val targetEvSteps = (normalEvSteps + shortBiasSteps).coerceIn(
+                            p.diagnostics.evRangeSteps.first,
+                            p.diagnostics.evRangeSteps.last
+                        )
+                        if (isShortFrame && p.diagnostics.evStepFloat > 0f) {
+                            val deltaEv = (targetEvSteps - normalEvSteps) * p.diagnostics.evStepFloat
+                            computedAeShortRatio = Math.pow(2.0, deltaEv.toDouble()).toFloat().coerceIn(0.15f, 0.90f)
+                        }
                         set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
                         set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, targetEvSteps)
                     }
@@ -751,7 +780,9 @@ class VelaCameraEngine(private val context: Context) {
                     rowStrideBytes = capturedStride,
                     characteristics = p.characteristics,
                     captureResult = resultMeta,
-                    pixelStrideBytes = capturedPixelStride
+                    pixelStrideBytes = capturedPixelStride,
+                    shortFrameCount = safeShort,
+                    shortExposureRatio = computedAeShortRatio
                 )
             } else null
 
@@ -799,7 +830,7 @@ class VelaCameraEngine(private val context: Context) {
 
     private fun shouldRequestMaxRes(formatMode: FormatMode, prioritize64: Boolean): Boolean {
         val p = profile ?: return false
-        return (formatMode == FormatMode.MAX_64MP || (prioritize64 && formatMode != FormatMode.RAW_DNG)) &&
+        return (formatMode == FormatMode.LUMO_ONLY || (prioritize64 && formatMode != FormatMode.RAW_NEUTRAL)) &&
             p.diagnostics.supportsUltraHighRes
     }
 
@@ -898,7 +929,7 @@ class VelaCameraEngine(private val context: Context) {
         // Capture directly from full native RAW_SENSOR (16.0MP 4624×3468) for Photo & Portrait!
         // Only allocate JPEG stream as a fallback when RAW_SENSOR is unavailable or rejected by HAL.
         if (useRawPrimary && chosenRawSize != null) {
-            rawReader = ImageReader.newInstance(chosenRawSize.width, chosenRawSize.height, ImageFormat.RAW_SENSOR, 10).apply {
+            rawReader = ImageReader.newInstance(chosenRawSize.width, chosenRawSize.height, ImageFormat.RAW_SENSOR, 12).apply {
                 setOnImageAvailableListener({ reader ->
                     val img: Image = reader.acquireNextImage() ?: return@setOnImageAvailableListener
                     var closeImg = true

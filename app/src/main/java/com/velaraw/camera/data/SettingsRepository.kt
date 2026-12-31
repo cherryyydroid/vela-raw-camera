@@ -55,6 +55,7 @@ class SettingsRepository(context: Context) {
             defaultAperture = prefs.getFloat(KEY_DEFAULT_APERTURE, 2.0f),
             edgeRefinementStrength = prefs.getFloat(KEY_EDGE_REFINEMENT, 0.78f),
             saveDepthMap = prefs.getBoolean(KEY_SAVE_DEPTH, false),
+            saveFlatDng = prefs.getBoolean(KEY_SAVE_FLAT_DNG, false),
             clearChem = clearChem
         )
     }
@@ -89,6 +90,7 @@ class SettingsRepository(context: Context) {
             putFloat(KEY_DEFAULT_APERTURE, s.defaultAperture)
             putFloat(KEY_EDGE_REFINEMENT, s.edgeRefinementStrength)
             putBoolean(KEY_SAVE_DEPTH, s.saveDepthMap)
+            putBoolean(KEY_SAVE_FLAT_DNG, s.saveFlatDng)
 
             putFloat(KEY_BLUR, s.clearChem.blurIntensity)
             putFloat(KEY_TINT, s.clearChem.surfaceTint)
@@ -118,6 +120,7 @@ class SettingsRepository(context: Context) {
         private const val KEY_DEFAULT_APERTURE = "default_aperture"
         private const val KEY_EDGE_REFINEMENT = "edge_refinement"
         private const val KEY_SAVE_DEPTH = "save_depth"
+        private const val KEY_SAVE_FLAT_DNG = "save_flat_dng"
 
         private const val KEY_BLUR = "cc_blur"
         private const val KEY_TINT = "cc_tint"

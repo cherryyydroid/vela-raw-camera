@@ -322,7 +322,7 @@ fun CameraScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Format toggle: RAW (DNG) | RAW + NEUTRAL | 64MP MAX
+                // Format toggle: RAW + LUMO | RAW NEUTRAL | LUMO COLOR
                 LiquidGlassCapsule(
                     modifier = Modifier
                         .height(38.dp)
@@ -336,7 +336,11 @@ fun CameraScreen(
                         BasicText(
                             text = formatMode.displayLabel,
                             style = typo.capsuleLabel.copy(
-                                color = if (formatMode.shortLabel == "64MP") Color(0xFFF6D365) else Color.White
+                                color = if (formatMode.shortLabel == "LUMO" || formatMode.shortLabel == "RAW+LUMO") {
+                                    Color(0xFFF6D365)
+                                } else {
+                                    Color.White
+                                }
                             )
                         )
                     }

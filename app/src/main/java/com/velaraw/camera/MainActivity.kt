@@ -121,8 +121,8 @@ class MainActivity : ComponentActivity() {
                                         photo = photo,
                                         atmosphereBitmap = atmosphereBitmap,
                                         onBack = { viewModel.navigateTo(AppScreen.CAMERA) },
-                                        onOpenLightroom = { viewModel.openInLightroom(this@MainActivity, it) },
-                                        onOpenGallery = { viewModel.openInGallery(this@MainActivity, it) },
+                                        onOpenLightroom = { p, activeUri -> viewModel.openInLightroom(this@MainActivity, p, activeUri) },
+                                        onOpenGallery = { p, activeUri -> viewModel.openInGallery(this@MainActivity, p, activeUri) },
                                         onDelete = { viewModel.deletePhoto(it) },
                                         onRetryJob = { viewModel.retryJob(it) },
                                         onOpenDiagnosticLab = { viewModel.navigateTo(AppScreen.DIAGNOSTIC_LAB) }
@@ -133,11 +133,13 @@ class MainActivity : ComponentActivity() {
                             }
                             AppScreen.SETTINGS -> {
                                 val depthStatus by viewModel.depthEngineTelemetry.collectAsState()
+                                val edgeSamStatus by viewModel.edgeSamTelemetry.collectAsState()
                                 SettingsScreen(
                                     settings = settings,
                                     diagnostics = diagnostics,
                                     atmosphereBitmap = atmosphereBitmap,
                                     depthEngineStatus = depthStatus,
+                                    edgeSamStatus = edgeSamStatus,
                                     gravityOrientationStatus = viewModel.getGravityOrientationTelemetry(),
                                     onOpenDiagnosticLab = { viewModel.navigateTo(AppScreen.DIAGNOSTIC_LAB) },
                                     onBack = { viewModel.navigateTo(AppScreen.CAMERA) },

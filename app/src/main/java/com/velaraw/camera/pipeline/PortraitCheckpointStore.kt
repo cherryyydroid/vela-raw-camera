@@ -1,6 +1,7 @@
 package com.velaraw.camera.pipeline
 
 import android.content.Context
+import com.velaraw.camera.color.LumoColorEngine
 import com.velaraw.camera.portrait.PortraitDepthEngine
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -12,13 +13,14 @@ import java.io.FileOutputStream
 
 /**
  * Manages internal cache disk checkpoints keyed by `jobId` so Android 14 WorkManager restarts
- * resume immediately without repeating Sabre Bayer MFSR, ONNX depth, or ML Kit segmentation.
+ * resume immediately without repeating Sabre Bayer MFSR, ONNX depth, or EdgeSAM segmentation.
  * Automatically purged on job completion or cancellation.
  */
 object PortraitCheckpointStore {
 
-    private const val DEPTH_MAGIC = 0x56445054 // "VDPT"
+    private const val DEPTH_MAGIC = 0x56445055 // "VDPU" v2 (+ EdgeSAM fields)
     private const val MATTE_MAGIC = 0x564D4154 // "VMAT"
+    private const val WB_MAGIC = 0x56574238    // "VWB8" (48-zone 6x8 spatial WB grid)
 
     fun jobDir(context: Context, jobId: String): File =
         File(File(context.cacheDir, "vela_checkpoints"), jobId).also { it.mkdirs() }
@@ -32,11 +34,55 @@ object PortraitCheckpointStore {
     fun matteFile(context: Context, jobId: String): File =
         File(jobDir(context, jobId), "alpha_matte.bin")
 
+    fun wbZonesFile(context: Context, jobId: String): File =
+        File(jobDir(context, jobId), "wb_48zone.bin")
+
     fun clearJob(context: Context, jobId: String) {
         runCatching {
             File(File(context.cacheDir, "vela_checkpoints"), jobId).deleteRecursively()
         }
     }
+
+    fun saveWbGrid(context: Context, jobId: String, grid: LumoColorEngine.SpatialWbGrid) {
+        runCatching {
+            val f = wbZonesFile(context, jobId)
+            val tmp = File(f.parentFile, "${f.name}.tmp")
+            DataOutputStream(BufferedOutputStream(FileOutputStream(tmp), 4096)).use { out ->
+                out.writeInt(WB_MAGIC)
+                out.writeInt(grid.cols)
+                out.writeInt(grid.rows)
+                out.writeInt(grid.minCctK)
+                out.writeInt(grid.maxCctK)
+                out.writeBoolean(grid.isMixedLighting)
+                writeFloatArray(out, grid.rResidualGain)
+                writeFloatArray(out, grid.bResidualGain)
+                writeFloatArray(out, grid.cctKelvin)
+                writeFloatArray(out, grid.confidence)
+            }
+            if (!tmp.renameTo(f)) {
+                tmp.copyTo(f, overwrite = true)
+                tmp.delete()
+            }
+        }
+    }
+
+    fun loadWbGrid(context: Context, jobId: String): LumoColorEngine.SpatialWbGrid? = runCatching {
+        val f = wbZonesFile(context, jobId)
+        if (!f.exists()) return null
+        DataInputStream(BufferedInputStream(FileInputStream(f), 4096)).use { inp ->
+            if (inp.readInt() != WB_MAGIC) return null
+            val cols = inp.readInt()
+            val rows = inp.readInt()
+            val minK = inp.readInt()
+            val maxK = inp.readInt()
+            val mixed = inp.readBoolean()
+            val rGain = readFloatArray(inp)
+            val bGain = readFloatArray(inp)
+            val cct = readFloatArray(inp)
+            val conf = readFloatArray(inp)
+            LumoColorEngine.SpatialWbGrid(cols, rows, rGain, bGain, cct, conf, minK, maxK, mixed)
+        }
+    }.getOrNull()
 
     fun saveDepthAndMatte(
         context: Context,
@@ -52,6 +98,20 @@ object PortraitCheckpointStore {
                 out.writeInt(result.height)
                 out.writeBoolean(result.usedMonocularModel)
                 out.writeBoolean(result.usedMlKit)
+                out.writeBoolean(result.usedEdgeSam)
+                out.writeLong(result.edgeSamMs)
+                out.writeUTF(result.edgeSamTelemetry)
+                val pos = result.positivePromptNorm
+                out.writeBoolean(pos != null)
+                if (pos != null) {
+                    out.writeFloat(pos.first)
+                    out.writeFloat(pos.second)
+                }
+                out.writeInt(result.negativePromptsNorm.size)
+                for ((nx, ny) in result.negativePromptsNorm) {
+                    out.writeFloat(nx)
+                    out.writeFloat(ny)
+                }
                 out.writeFloat(result.focalDepth)
                 out.writeFloat(result.recommendedAperture)
                 out.writeLong(result.depthInferenceMs)
@@ -101,6 +161,13 @@ object PortraitCheckpointStore {
             val h = dIn.readInt()
             val usedMono = dIn.readBoolean()
             val usedMlKit = dIn.readBoolean()
+            val usedEdgeSam = dIn.readBoolean()
+            val edgeSamMs = dIn.readLong()
+            val edgeSamTel = dIn.readUTF()
+            val hasPos = dIn.readBoolean()
+            val pos = if (hasPos) dIn.readFloat() to dIn.readFloat() else null
+            val negCount = dIn.readInt().coerceIn(0, 8)
+            val negs = List(negCount) { dIn.readFloat() to dIn.readFloat() }
             val focalDepth = dIn.readFloat()
             val recAperture = dIn.readFloat()
             val depthInfMs = dIn.readLong()
@@ -145,7 +212,12 @@ object PortraitCheckpointStore {
                 segmentationMs = segMs,
                 guidedFilterMs = guidedMs,
                 cocMs = cocMs,
-                backendLabel = backend
+                backendLabel = backend,
+                usedEdgeSam = usedEdgeSam,
+                edgeSamMs = edgeSamMs,
+                edgeSamTelemetry = edgeSamTel,
+                positivePromptNorm = pos,
+                negativePromptsNorm = negs
             )
         }
     }.getOrNull()

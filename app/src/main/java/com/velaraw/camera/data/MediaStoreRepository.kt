@@ -278,7 +278,7 @@ class MediaStoreRepository(private val context: Context) {
 
         if (entries.isEmpty()) return@withContext null
 
-        // Prefer a viewable completed neutral/portrait render as primary preview, paired with matching DNG.
+        // Prefer a viewable completed LUMO / RAW portrait / neutral render as primary preview, paired cleanly.
         val primary = entries.firstOrNull {
             !it.displayName.endsWith("_DEPTH.png", ignoreCase = true) &&
                 !it.displayName.endsWith("_FLAT.jpg", ignoreCase = true) &&
@@ -289,34 +289,47 @@ class MediaStoreRepository(private val context: Context) {
             !it.mimeType.equals("image/x-adobe-dng", ignoreCase = true)
         } ?: entries.first()
 
-        val basePrefix = stripSuffix(primary.displayName)
+        val pairKey = extractPairKey(primary.displayName)
         val pairedDng = entries.firstOrNull {
             it.mimeType.equals("image/x-adobe-dng", ignoreCase = true) &&
-                stripSuffix(it.displayName) == basePrefix
-        } ?: entries.firstOrNull {
-            it.mimeType.equals("image/x-adobe-dng", ignoreCase = true)
+                extractPairKey(it.displayName) == pairKey
         }
+        val pairedLumo = entries.firstOrNull {
+            !it.mimeType.equals("image/x-adobe-dng", ignoreCase = true) &&
+                it.displayName.startsWith("VELA_LUMO_PORTRAIT_", ignoreCase = true) &&
+                extractPairKey(it.displayName) == pairKey
+        }
+        val pairedRawPortrait = entries.firstOrNull {
+            !it.mimeType.equals("image/x-adobe-dng", ignoreCase = true) &&
+                it.displayName.startsWith("VELA_RAW_PORTRAIT_", ignoreCase = true) &&
+                extractPairKey(it.displayName) == pairKey
+        }
+        val basePrefix = stripSuffix(primary.displayName)
         val unblurred = entries.firstOrNull {
             it.displayName.startsWith("${basePrefix}_FLAT.")
         }
         val depth = entries.firstOrNull {
-            it.displayName.startsWith("${basePrefix}_DEPTH.")
+            it.displayName.startsWith("${basePrefix}_DEPTH.") ||
+                (pairKey.isNotEmpty() && extractPairKey(it.displayName) == pairKey && it.displayName.endsWith("_DEPTH.png", ignoreCase = true))
         }
 
+        val resolvedPreview = pairedLumo ?: pairedRawPortrait ?: primary
         CapturedPhoto(
-            id = primary.id,
-            displayName = primary.displayName,
-            previewUri = primary.uri,
+            id = resolvedPreview.id,
+            displayName = resolvedPreview.displayName,
+            previewUri = resolvedPreview.uri,
             dngUri = pairedDng?.uri ?: primary.uri.takeIf { primary.mimeType == "image/x-adobe-dng" },
-            unblurredUri = unblurred?.uri,
+            rawPortraitUri = pairedRawPortrait?.uri,
+            lumoUri = pairedLumo?.uri,
+            unblurredUri = unblurred?.uri ?: pairedRawPortrait?.uri,
             depthUri = depth?.uri,
-            mimeType = primary.mimeType,
-            width = primary.width,
-            height = primary.height,
-            dateTakenMs = primary.dateMs,
-            isPortrait = primary.displayName.contains("PORTRAIT", ignoreCase = true),
-            isMaxRes = primary.width.toLong() * primary.height.toLong() >= 40_000_000L,
-            jobState = if (primary.displayName.endsWith("_PREVIEW.jpg", ignoreCase = true)) {
+            mimeType = resolvedPreview.mimeType,
+            width = resolvedPreview.width,
+            height = resolvedPreview.height,
+            dateTakenMs = resolvedPreview.dateMs,
+            isPortrait = resolvedPreview.displayName.contains("PORTRAIT", ignoreCase = true),
+            isMaxRes = resolvedPreview.width.toLong() * resolvedPreview.height.toLong() >= 23_000_000L,
+            jobState = if (resolvedPreview.displayName.endsWith("_PREVIEW.jpg", ignoreCase = true)) {
                 CaptureJobState.PREVIEW_READY
             } else {
                 CaptureJobState.COMPLETED
@@ -326,7 +339,14 @@ class MediaStoreRepository(private val context: Context) {
 
     suspend fun deletePhotoSet(photo: CapturedPhoto): Boolean = withContext(Dispatchers.IO) {
         var deletedAny = false
-        val uris = listOfNotNull(photo.previewUri, photo.dngUri, photo.unblurredUri, photo.depthUri).distinct()
+        val uris = listOfNotNull(
+            photo.previewUri,
+            photo.dngUri,
+            photo.rawPortraitUri,
+            photo.lumoUri,
+            photo.unblurredUri,
+            photo.depthUri
+        ).distinct()
         for (uri in uris) {
             runCatching {
                 if (context.contentResolver.delete(uri, null, null) > 0) {
@@ -475,6 +495,49 @@ class MediaStoreRepository(private val context: Context) {
             .removeSuffix("_DEPTH")
             .removeSuffix("_NEUTRAL")
             .removeSuffix("_PREVIEW")
+    }
+
+    private fun extractPairKey(name: String): String = extractPairKeyStatic(name)
+
+    companion object {
+        const val PORTRAIT_JPEG_QUALITY = 98
+        const val RAW_PORTRAIT_PREFIX = "VELA_RAW_PORTRAIT_"
+        const val LUMO_PORTRAIT_PREFIX = "VELA_LUMO_PORTRAIT_"
+
+        fun rawPortraitBaseName(baseName: String): String {
+            val stamp = extractPairKeyStatic(baseName)
+            return if (stamp.isNotEmpty() && baseName.contains("PORTRAIT", ignoreCase = true)) {
+                "${RAW_PORTRAIT_PREFIX}$stamp"
+            } else {
+                "${baseName}_RAW"
+            }
+        }
+
+        fun lumoPortraitBaseName(baseName: String): String {
+            val stamp = extractPairKeyStatic(baseName)
+            return if (stamp.isNotEmpty() && baseName.contains("PORTRAIT", ignoreCase = true)) {
+                "${LUMO_PORTRAIT_PREFIX}$stamp"
+            } else {
+                "${baseName}_LUMO"
+            }
+        }
+
+        fun extractPairKeyStatic(name: String): String {
+            val stem = name.substringBeforeLast('.')
+                .removeSuffix("_FLAT")
+                .removeSuffix("_DEPTH")
+                .removeSuffix("_NEUTRAL")
+                .removeSuffix("_PREVIEW")
+                .removeSuffix("_RAW")
+                .removeSuffix("_LUMO")
+            return when {
+                stem.startsWith(RAW_PORTRAIT_PREFIX, ignoreCase = true) -> stem.substring(RAW_PORTRAIT_PREFIX.length)
+                stem.startsWith(LUMO_PORTRAIT_PREFIX, ignoreCase = true) -> stem.substring(LUMO_PORTRAIT_PREFIX.length)
+                stem.startsWith("VELA_PORTRAIT_", ignoreCase = true) -> stem.substring("VELA_PORTRAIT_".length)
+                stem.startsWith("VELA_", ignoreCase = true) -> stem.substring("VELA_".length)
+                else -> stem
+            }
+        }
     }
 
     private data class MediaRow(

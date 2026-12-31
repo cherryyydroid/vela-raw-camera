@@ -9,6 +9,7 @@ import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.BlackLevelPattern
 import android.hardware.camera2.params.ColorSpaceTransform
 import android.hardware.camera2.params.RggbChannelVector
+import com.velaraw.camera.color.LumoColorEngine
 import com.velaraw.camera.data.FocalPreset
 import com.velaraw.camera.data.OutputResolution
 import com.velaraw.camera.data.ResolutionClass
@@ -38,18 +39,13 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Sabre-style Multi-Frame Bayer Super-Resolution (MFSR) engine.
- *
- * Operates directly on 6–8 native 16.0MP (4624×3468) `ImageFormat.RAW_SENSOR` frames spooled on disk:
- * 1. Green-channel linear proxy + sharpest-frame anchor selection.
- * 2. Coarse-to-fine sub-pixel translational registration with parabolic sub-pixel refinement.
- * 3. Bayer-aligned 32×32 tile motion rejection (3×3 dilated) + per-sample Huber/Wiener weighting.
- * 4. Pre-demosaic RBF/drizzle accumulation directly onto R, Gr, Gb, B channels of the target
- *    16MP (4624×3468), 24MP (5656×4242), or 32MP (6528×4896) grid BEFORE demosaicing.
- * 5. Mild green-guided color-difference smoothing + WB gains + Camera2 3×3 CCM + neutral
- *    highlight-safe companion tone transfer (NEVER modifies untouched linear `.dng` files).
- * 6. Single canonical rotation via [CameraOrientation] streamed into a compact upright RGB24 disk
- *    checkpoint so 24MP/32MP processing never triggers OOM on Snapdragon 695.
+ * Sabre-style Multi-Frame Bayer Super-Resolution (MFSR) engine with:
+ * - Deep HDR+ burst support (normal frames + short -1.5 EV highlight-protection frames fused in linear space)
+ * - Quarter-pixel multi-scale sub-pixel registration with 32×32 Huber/Wiener tile motion rejection
+ * - Linear-space Richardson-Lucy optical PSF deconvolution (pre-tone-mapping)
+ * - Luminance-preserving BT.709 YCbCr chroma denoise + dual-scale edge-clamped micro-contrast
+ * - 48-zone (6×8) spatial illuminant accumulation for OPPO Find X10 Pro Max LUMO True Image Engine
+ * - CFA-aligned ROI-first 2x/3x Portrait MFSR directly to 16MP / 24MP / 32MP upright checkpoints
  */
 object BayerSuperResEngine {
 
@@ -70,7 +66,9 @@ object BayerSuperResEngine {
         val whiteLevel: Float,
         val wbGains: FloatArray,      // [R, Gr, Gb, B] normalized green=1.0
         val ccm: FloatArray,          // 3x3 row-major camera linear RGB -> linear sRGB
-        val pixelStrideBytes: Int = 2
+        val pixelStrideBytes: Int = 2,
+        val shortFrameCount: Int = 0,
+        val shortExposureRatio: Float = 0.3535f // ~ -1.5 EV
     ) {
         override fun equals(other: Any?): Boolean = this === other
         override fun hashCode(): Int = width * 31 + height
@@ -266,7 +264,12 @@ object BayerSuperResEngine {
 
     data class MergeOutcome(
         val checkpointFile: File,
-        val header: CheckpointHeader
+        val header: CheckpointHeader,
+        val wbGrid: LumoColorEngine.SpatialWbGrid = LumoColorEngine.neutralWbGrid(),
+        val hdrShortFramesMerged: Int = 0,
+        val psfDeconvMs: Long = 0L,
+        val chromaDenoiseMs: Long = 0L,
+        val microContrastMs: Long = 0L
     )
 
     /**
@@ -278,7 +281,9 @@ object BayerSuperResEngine {
         rowStrideBytes: Int,
         characteristics: CameraCharacteristics,
         captureResult: TotalCaptureResult?,
-        pixelStrideBytes: Int = 2
+        pixelStrideBytes: Int = 2,
+        shortFrameCount: Int = 0,
+        shortExposureRatio: Float = 0.3535f
     ): RawMetadata {
         val cfa = characteristics.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
             ?: CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB
@@ -353,7 +358,9 @@ object BayerSuperResEngine {
             whiteLevel = white,
             wbGains = gains,
             ccm = ccm,
-            pixelStrideBytes = pixelStrideBytes.coerceAtLeast(2)
+            pixelStrideBytes = pixelStrideBytes.coerceAtLeast(2),
+            shortFrameCount = shortFrameCount.coerceAtLeast(0),
+            shortExposureRatio = shortExposureRatio.coerceIn(0.15f, 0.90f)
         )
     }
 
@@ -486,7 +493,8 @@ object BayerSuperResEngine {
         val rafs = ArrayList<RandomAccessFile>(rawFrameFiles.size)
         val maps = ArrayList<MappedByteBuffer>(rawFrameFiles.size)
         try {
-            for (f in rawFrameFiles.take(8)) {
+            val cappedFiles = rawFrameFiles.take(12)
+            for (f in cappedFiles) {
                 val raf = RandomAccessFile(f, "r")
                 val mb = raf.channel.map(FileChannel.MapMode.READ_ONLY, 0L, raf.length())
                 mb.order(ByteOrder.LITTLE_ENDIAN)
@@ -494,12 +502,17 @@ object BayerSuperResEngine {
                 maps.add(mb)
             }
 
+            val totalCount = maps.size
+            val declaredShort = meta.shortFrameCount.coerceIn(0, (totalCount - 1).coerceAtLeast(0))
+            val normalCount = (totalCount - declaredShort).coerceAtLeast(1)
+            val shortExpRatio = meta.shortExposureRatio.coerceIn(0.15f, 0.90f)
+
             // 1. Copy ONLY the CFA-aligned Bayer ROI into a single reusable ShortArray for proxies.
             val pScale = if (roiW <= 2400) 4 else 8
             val pW = (roiW / pScale).coerceAtLeast(32)
             val pH = (roiH / pScale).coerceAtLeast(32)
             val reusableRoi = ShortArray(roiW * roiH)
-            val proxies = maps.map { buf ->
+            val proxies = maps.mapIndexed { idx, buf ->
                 val pixels = copyRawRegionToShortArray(
                     buffer = buf,
                     fullWidth = fullW,
@@ -513,19 +526,34 @@ object BayerSuperResEngine {
                     reuseBuffer = reusableRoi
                 )
                 val slice = RawSlice(pixels, roiW, startRow = 0, rowCount = roiH)
-                buildGreenProxy(slice, roiW, roiH, pW, pH, pScale, meta)
+                val proxy = buildGreenProxy(slice, roiW, roiH, pW, pH, pScale, meta)
+                // Scale short highlight-protection frames up ONLY in proxy space for reliable alignment.
+                if (idx >= normalCount) {
+                    val invRatio = 1f / shortExpRatio
+                    for (p in proxy.indices) proxy[p] = (proxy[p] * invRatio).coerceIn(0f, 1f)
+                }
+                proxy
             }
 
-            val sharpestIdx = selectSharpestProxyIndex(proxies, pW, pH)
+            // Pick sharpest anchor strictly among normal-exposure frames so a darker short frame never anchors.
+            val sharpestIdx = selectSharpestProxyIndex(proxies.take(normalCount), pW, pH)
             val orderedMaps = ArrayList<MappedByteBuffer>(maps.size)
             val orderedProxies = ArrayList<FloatArray>(proxies.size)
+            val isShortFrame = ArrayList<Boolean>(maps.size)
             orderedMaps.add(maps[sharpestIdx])
             orderedProxies.add(proxies[sharpestIdx])
-            for (i in maps.indices) {
+            isShortFrame.add(false)
+            for (i in 0 until normalCount) {
                 if (i != sharpestIdx) {
                     orderedMaps.add(maps[i])
                     orderedProxies.add(proxies[i])
+                    isShortFrame.add(false)
                 }
+            }
+            for (i in normalCount until totalCount) {
+                orderedMaps.add(maps[i])
+                orderedProxies.add(proxies[i])
+                isShortFrame.add(true)
             }
 
             // 2. Load sharpest anchor ROI once into ShortArray, and reuse candBufArray for candidates.
@@ -549,7 +577,8 @@ object BayerSuperResEngine {
             val tilesY = (roiH + tileSize - 1) / tileSize
 
             val shifts = MutableList<SubPixelShift?>(orderedMaps.size) { SubPixelShift(0f, 0f) }
-            val acceptedIndices = ArrayList<Int>(orderedMaps.size)
+            val acceptedNormalIndices = ArrayList<Int>(normalCount)
+            val acceptedShortIndices = ArrayList<Int>(declaredShort)
             val tileRejectMasks = HashMap<Int, BooleanArray>()
             var framesRejected = 0
 
@@ -580,6 +609,18 @@ object BayerSuperResEngine {
                 )
                 val cdx = cDxP * pScale
                 val cdy = cDyP * pScale
+
+                if (isShortFrame[k]) {
+                    val safeShift = sanitizeShift(cdx.toFloat(), cdy.toFloat(), maxAbsShift = 48f)
+                    shifts[k] = safeShift
+                    if (safeShift == null) {
+                        framesRejected++
+                    } else {
+                        acceptedShortIndices.add(k)
+                    }
+                    continue
+                }
+
                 val rawShift = refineSubPixelRawShift(refSlice, candSlice, roiW, roiH, cdx, cdy, meta)
                 val safeShift = sanitizeShift(rawShift.dx, rawShift.dy, maxAbsShift = 48f)
                 shifts[k] = safeShift
@@ -604,12 +645,13 @@ object BayerSuperResEngine {
                 if (mask == null) {
                     framesRejected++
                 } else {
-                    acceptedIndices.add(k)
+                    acceptedNormalIndices.add(k)
                     tileRejectMasks[k] = mask
                 }
             }
 
-            val framesMerged = 1 + acceptedIndices.size
+            val framesMerged = 1 + acceptedNormalIndices.size
+            val hdrShortMerged = acceptedShortIndices.size
             val sigmaR = when {
                 isHighUpscale -> 0.56f
                 outputResolution == OutputResolution.ULTRA_SR_32MP -> 0.54f
@@ -619,11 +661,20 @@ object BayerSuperResEngine {
             val invTwoSigma2 = 1f / (2f * sigmaR * sigmaR)
             val huberK = (noiseSigma * 2.8f).coerceIn(0.015f, 0.08f)
             val noiseVar = (noiseSigma * noiseSigma).coerceAtLeast(1e-5f)
+            val invShortRatio = 1f / shortExpRatio
 
-            // Precompute exposure/neutral tone lookup from the sharpest reference proxy ONLY (companion JPEG!).
+            // Precompute exposure/neutral tone lookup from sharpest reference proxy (neutral Lightroom-ready output).
             val toneLut = buildNeutralCompanionToneLut(refProxy, isBacklitScene)
+            val wbAccumulator = LumoColorEngine.ZoneWbAccumulator()
+            val wbRGlobal = meta.wbGains[CH_R]
+            val wbGGlobal = (meta.wbGains[CH_GR] + meta.wbGains[CH_GB]) * 0.5f
+            val wbBGlobal = meta.wbGains[CH_B]
 
-            // 4. Pre-demosaic Bayer MFSR directly from ROI onto full target grid in bounded strips.
+            var psfTotalMs = 0L
+            var chromaTotalMs = 0L
+            var microTotalMs = 0L
+
+            // 4. Pre-demosaic HDR+ Bayer MFSR directly from ROI onto full target grid in bounded strips.
             val tmpFile = File(checkpointFile.parentFile, "${checkpointFile.name}.tmp")
             checkpointFile.parentFile?.mkdirs()
 
@@ -662,28 +713,32 @@ object BayerSuperResEngine {
                     val refStripMaxY = (floor((yBase + rowsThisStrip - 1) * invScaleY - 0.5f).toInt() + 3)
                         .coerceIn(refStripMinY + 1, roiH)
 
-                    // Build compact per-frame ShortArray row slices inside the cropped Bayer ROI.
-                    val candSlices = acceptedIndices.mapNotNull { idx ->
-                        val sh = shifts[idx] ?: return@mapNotNull null
-                        val cMinY = (refStripMinY + floor(sh.dy).toInt() - 2).coerceIn(0, roiH - 1)
-                        val cMaxY = (refStripMaxY + kotlin.math.ceil(sh.dy).toInt() + 2).coerceIn(cMinY + 1, roiH)
-                        val cPix = copyRawRegionToShortArray(
-                            buffer = orderedMaps[idx],
-                            fullWidth = fullW,
-                            fullHeight = fullH,
-                            rowStrideBytes = rowStrideBytes,
-                            pixelStrideBytes = pixelStrideBytes,
-                            startX = roi.x0,
-                            startY = roi.y0 + cMinY,
-                            regionWidth = roiW,
-                            regionHeight = cMaxY - cMinY
-                        )
-                        Triple(idx, sh, RawSlice(cPix, roiW, startRow = cMinY, rowCount = cMaxY - cMinY))
-                    }
+                    fun buildSlices(indices: List<Int>): List<Triple<Int, SubPixelShift, RawSlice>> =
+                        indices.mapNotNull { idx ->
+                            val sh = shifts[idx] ?: return@mapNotNull null
+                            val cMinY = (refStripMinY + floor(sh.dy).toInt() - 2).coerceIn(0, roiH - 1)
+                            val cMaxY = (refStripMaxY + kotlin.math.ceil(sh.dy).toInt() + 2).coerceIn(cMinY + 1, roiH)
+                            val cPix = copyRawRegionToShortArray(
+                                buffer = orderedMaps[idx],
+                                fullWidth = fullW,
+                                fullHeight = fullH,
+                                rowStrideBytes = rowStrideBytes,
+                                pixelStrideBytes = pixelStrideBytes,
+                                startX = roi.x0,
+                                startY = roi.y0 + cMinY,
+                                regionWidth = roiW,
+                                regionHeight = cMaxY - cMinY
+                            )
+                            Triple(idx, sh, RawSlice(cPix, roiW, startRow = cMinY, rowCount = cMaxY - cMinY))
+                        }
+
+                    val candSlices = buildSlices(acceptedNormalIndices)
+                    val shortSlices = buildSlices(acceptedShortIndices)
 
                     val chunkRows = (rowsThisStrip + cpuCores - 1) / cpuCores
+                    var stripPsfMs = 0L
                     coroutineScope {
-                        (0 until cpuCores).map { cIdx ->
+                        val msList = (0 until cpuCores).map { cIdx ->
                             val lyStart = cIdx * chunkRows
                             val lyEnd = minOf(lyStart + chunkRows, rowsThisStrip)
                             if (lyStart >= lyEnd) return@map null
@@ -693,14 +748,20 @@ object BayerSuperResEngine {
                                 val linG = FloatArray(localH * dstRawW)
                                 val linB = FloatArray(localH * dstRawW)
 
+                                val chunkWbR = DoubleArray(LumoColorEngine.ZONE_COUNT)
+                                val chunkWbG = DoubleArray(LumoColorEngine.ZONE_COUNT)
+                                val chunkWbB = DoubleArray(LumoColorEngine.ZONE_COUNT)
+                                val chunkWbC = LongArray(LumoColorEngine.ZONE_COUNT)
+
                                 val refShiftBias = 1.65f
-                                val kernelHalf = if (isHighUpscale) 1 else 0 // 4x4 Lanczos-2 support when upscaling >1.35x
+                                val kernelHalf = if (isHighUpscale) 1 else 0
                                 for (ly in 0 until localH) {
                                     val oy = yBase + lyStart + ly
                                     val ry = oy * invScaleY
                                     val baseY0 = floor(ry - 0.5f).toInt().coerceIn(0, (roiH - 2).coerceAtLeast(0))
                                     val tileY = (baseY0 / tileSize).coerceIn(0, tilesY - 1)
                                     val rowOut = ly * dstRawW
+                                    val zoneY = ((oy * LumoColorEngine.GRID_ROWS) / dstRawH).coerceIn(0, LumoColorEngine.GRID_ROWS - 1)
 
                                     for (ox in 0 until dstRawW) {
                                         val rx = ox * invScaleX
@@ -712,7 +773,6 @@ object BayerSuperResEngine {
                                         var sumG = 0f; var wG = 0f
                                         var sumB = 0f; var wB = 0f
 
-                                        // Anchor reference frame Bayer samples (even ROI origin preserves exact CFA pattern)
                                         val yLoopEnd = if (isHighUpscale) 2 else 1
                                         val xLoopEnd = if (isHighUpscale) 2 else 1
                                         for (dyQ in -kernelHalf..yLoopEnd) {
@@ -741,7 +801,6 @@ object BayerSuperResEngine {
 
                                         val refMeanG = if (wG > 1e-5f) sumG / wG else 0.25f
 
-                                        // Accumulate aligned sub-pixel samples from motion-vetted burst frames
                                         if (candSlices.isNotEmpty()) {
                                             for ((k, sh, candSlice) in candSlices) {
                                                 val mask = tileRejectMasks[k]
@@ -786,25 +845,84 @@ object BayerSuperResEngine {
                                             }
                                         }
 
-                                        val gOut = if (wG > 1e-5f) sumG / wG else refMeanG
+                                        var gOut = if (wG > 1e-5f) sumG / wG else refMeanG
+                                        var rOut = if (wR > 1e-5f) sumR / wR else gOut
+                                        var bOut = if (wB > 1e-5f) sumB / wB else gOut
+
+                                        // Seamless linear-space HDR+ highlight recovery from short -1.5 EV RAW frames.
+                                        if (shortSlices.isNotEmpty() && maxOf(rOut, gOut, bOut) >= 0.80f) {
+                                            var shR = 0f; var shWR = 0f
+                                            var shG = 0f; var shWG = 0f
+                                            var shB = 0f; var shWB = 0f
+                                            for ((_, sh, sSlice) in shortSlices) {
+                                                val sx0 = floor(rx + sh.dx - 0.5f).toInt()
+                                                val sy0 = floor(ry + sh.dy - 0.5f).toInt()
+                                                if (sx0 < 0 || sy0 < 0 || sx0 + 1 >= roiW || sy0 + 1 >= roiH) continue
+                                                for (dyQ in 0..1) {
+                                                    val sy = sy0 + dyQ
+                                                    for (dxQ in 0..1) {
+                                                        val sx = sx0 + dxQ
+                                                        val sv = (sSlice.readNormalized(sx, sy, meta) * invShortRatio).coerceIn(0f, 1.5f)
+                                                        when (channelForPixel(sx, sy, meta.cfaPattern)) {
+                                                            CH_R -> { shR += sv; shWR += 1f }
+                                                            CH_B -> { shB += sv; shWB += 1f }
+                                                            else -> { shG += sv; shWG += 1f }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if (shWG > 0f && shWR > 0f && shWB > 0f) {
+                                                val peak = maxOf(rOut, gOut, bOut)
+                                                val blend = ((peak - 0.80f) / 0.18f).coerceIn(0f, 0.85f)
+                                                val recR = (shR / shWR).coerceAtMost(1.0f)
+                                                val recG = (shG / shWG).coerceAtMost(1.0f)
+                                                val recB = (shB / shWB).coerceAtMost(1.0f)
+                                                if (rOut >= 0.80f) rOut = rOut * (1f - blend) + recR * blend
+                                                if (gOut >= 0.80f) gOut = gOut * (1f - blend) + recG * blend
+                                                if (bOut >= 0.80f) bOut = bOut * (1f - blend) + recB * blend
+                                            }
+                                        }
+
                                         linG[rowOut + ox] = gOut
-                                        linR[rowOut + ox] = if (wR > 1e-5f) sumR / wR else gOut
-                                        linB[rowOut + ox] = if (wB > 1e-5f) sumB / wB else gOut
+                                        linR[rowOut + ox] = rOut
+                                        linB[rowOut + ox] = bOut
+
+                                        // Subsample neutral midtone pixels into 48-zone (6×8) spatial WB accumulator.
+                                        if ((ox and 7) == 0 && (oy and 7) == 0 && gOut in 0.05f..0.88f) {
+                                            val maxC = maxOf(rOut, gOut, bOut)
+                                            val minC = minOf(rOut, gOut, bOut)
+                                            if ((maxC - minC) / maxC.coerceAtLeast(1e-4f) < 0.42f) {
+                                                val zoneX = ((ox * LumoColorEngine.GRID_COLS) / dstRawW)
+                                                    .coerceIn(0, LumoColorEngine.GRID_COLS - 1)
+                                                val zIdx = zoneY * LumoColorEngine.GRID_COLS + zoneX
+                                                chunkWbR[zIdx] += rOut.toDouble()
+                                                chunkWbG[zIdx] += gOut.toDouble()
+                                                chunkWbB[zIdx] += bOut.toDouble()
+                                                chunkWbC[zIdx]++
+                                            }
+                                        }
                                     }
                                 }
+                                wbAccumulator.mergeChunk(chunkWbR, chunkWbG, chunkWbB, chunkWbC)
 
-                                // Edge-directed shock-free luminance detail reconstruction for high-upscale 2x/3x portraits
-                                // (clamped strictly to local [min, max] neighborhood -> zero ringing, zero halos).
-                                if (isHighUpscale && localH >= 3 && dstRawW >= 3) {
-                                    applyEdgeDirectedDetailReconstruction(linG, linR, linB, dstRawW, localH, strength = 0.28f)
+                                // Stage 1 Clarity: Linear-space optical PSF deconvolution BEFORE tone mapping!
+                                val tPsf0 = System.nanoTime()
+                                if (localH >= 3 && dstRawW >= 3) {
+                                    ClarityEngine.applyLinearPsfDeconvolution(
+                                        linR = linR,
+                                        linG = linG,
+                                        linB = linB,
+                                        w = dstRawW,
+                                        h = localH,
+                                        iterations = if (isHighUpscale) 3 else 2,
+                                        sigma = 0.72f,
+                                        damping = 0.55f
+                                    )
                                 }
+                                val chunkPsfMs = ((System.nanoTime() - tPsf0) / 1_000_000L).coerceAtLeast(0L)
 
                                 // Mild green-guided color-difference clamp (suppresses moiré/zipper, zero halos!)
                                 val ccm = meta.ccm
-                                val wbR = meta.wbGains[CH_R]
-                                val wbG = (meta.wbGains[CH_GR] + meta.wbGains[CH_GB]) * 0.5f
-                                val wbB = meta.wbGains[CH_B]
-
                                 for (ly in 0 until localH) {
                                     val dstRowOffset = (lyStart + ly) * dstRawW * 3
                                     val row = ly * dstRawW
@@ -823,9 +941,9 @@ object BayerSuperResEngine {
                                             b = (b * 0.72f + (g + bgAvg) * 0.28f).coerceAtLeast(0f)
                                         }
 
-                                        val wr = r * wbR
-                                        val wg = g * wbG
-                                        val wb = b * wbB
+                                        val wr = r * wbRGlobal
+                                        val wg = g * wbGGlobal
+                                        val wb = b * wbBGlobal
 
                                         val sLinR = (ccm[0] * wr + ccm[1] * wg + ccm[2] * wb).coerceIn(0f, 1f)
                                         val sLinG = (ccm[3] * wr + ccm[4] * wg + ccm[5] * wb).coerceIn(0f, 1f)
@@ -837,15 +955,41 @@ object BayerSuperResEngine {
                                         stripRgb[oIdx + 2] = toneLut[(sLinB * 4096f).toInt().coerceIn(0, 4096)]
                                     }
                                 }
+                                chunkPsfMs
                             }
                         }.filterNotNull().awaitAll()
+                        stripPsfMs = msList.maxOrNull() ?: 0L
                     }
+                    psfTotalMs += stripPsfMs
+
+                    // Stage 2 Clarity: Luminance-preserving BT.709 YCbCr chroma denoise + dual-scale micro-contrast!
+                    val (cMs, mMs) = ClarityEngine.applyChromaDenoiseAndMicroContrastStrip(
+                        rgb24 = stripRgb,
+                        w = dstRawW,
+                        h = rowsThisStrip,
+                        chromaDenoiseEnabled = true,
+                        microContrastEnabled = true
+                    )
+                    chromaTotalMs += cMs
+                    microTotalMs += mMs
+
                     out.write(stripRgb)
                     yBase += rowsThisStrip
                 }
             }
 
-            // 5. Apply single canonical rotation from CameraOrientation once when writing final checkpoint.
+            // 5. Finalize 48-zone spatial WB grid & rotate both image + WB grid once via CameraOrientation.
+            val rawWbGrid = wbAccumulator.finalizeGrid(wbRGlobal, wbGGlobal, wbBGlobal, normRot == 90 || normRot == 270)
+            val uprightWbGrid = LumoColorEngine.rotateGridToUpright(
+                srcR = rawWbGrid.rResidualGain,
+                srcB = rawWbGrid.bResidualGain,
+                srcCct = rawWbGrid.cctKelvin,
+                srcConf = rawWbGrid.confidence,
+                cols = rawWbGrid.cols,
+                rows = rawWbGrid.rows,
+                rotationDegrees = normRot
+            )
+
             val elapsedMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
             val resClass = when {
                 fullW.toLong() * fullH.toLong() >= 48_000_000L -> ResolutionClass.NATIVE_64MP
@@ -880,7 +1024,15 @@ object BayerSuperResEngine {
                 tmpFile.delete()
             }
 
-            MergeOutcome(checkpointFile, header)
+            MergeOutcome(
+                checkpointFile = checkpointFile,
+                header = header,
+                wbGrid = uprightWbGrid,
+                hdrShortFramesMerged = hdrShortMerged,
+                psfDeconvMs = psfTotalMs,
+                chromaDenoiseMs = chromaTotalMs,
+                microContrastMs = microTotalMs
+            )
         } finally {
             rafs.forEach { runCatching { it.close() } }
         }
@@ -1241,10 +1393,10 @@ object BayerSuperResEngine {
         val denomX = 2f * (xl - 2f * c + xr)
         val denomY = 2f * (yl - 2f * c + yr)
         val subX = if (denomX.isFinite() && abs(denomX) > 1e-4f) {
-            (2f * (xl - xr) / denomX).coerceIn(-1.0f, 1.0f)
+            (((2f * (xl - xr) / denomX).coerceIn(-1.0f, 1.0f)) * 4f).roundToInt() * 0.25f
         } else 0f
         val subY = if (denomY.isFinite() && abs(denomY) > 1e-4f) {
-            (2f * (yl - yr) / denomY).coerceIn(-1.0f, 1.0f)
+            (((2f * (yl - yr) / denomY).coerceIn(-1.0f, 1.0f)) * 4f).roundToInt() * 0.25f
         } else 0f
         return SubPixelShift(bestDx + subX, bestDy + subY)
     }

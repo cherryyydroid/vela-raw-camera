@@ -1,6 +1,7 @@
 package com.velaraw.camera.ui.screens
 
 import android.graphics.Bitmap
+import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
@@ -67,18 +68,18 @@ import com.velaraw.camera.ui.theme.VelaIcons
 import kotlinx.coroutines.launch
 
 /**
- * Full-screen neutral preview screen over dynamic atmospheric blurred background.
- * Supports elastic drag-down dismissal, pinch-to-zoom, 3x Portrait Before/After toggle,
+ * Full-screen preview screen over dynamic atmospheric blurred background.
+ * Supports elastic drag-down dismissal, pinch-to-zoom, paired RAW / LUMO toggle capsule,
  * live AGSL aperture & manual focus-plane scrubbing, persistent job status / retry,
- * and direct Lightroom DNG handoff.
+ * and direct Lightroom Mobile handoff.
  */
 @Composable
 fun GalleryPreviewScreen(
     photo: CapturedPhoto,
     atmosphereBitmap: Bitmap?,
     onBack: () -> Unit,
-    onOpenLightroom: (CapturedPhoto) -> Unit,
-    onOpenGallery: (CapturedPhoto) -> Unit,
+    onOpenLightroom: (CapturedPhoto, Uri) -> Unit,
+    onOpenGallery: (CapturedPhoto, Uri) -> Unit,
     onDelete: (CapturedPhoto) -> Unit,
     modifier: Modifier = Modifier,
     onRetryJob: ((String) -> Unit)? = null,
@@ -99,6 +100,8 @@ fun GalleryPreviewScreen(
         }
     }
 
+    val hasRawLumoPair = photo.rawPortraitUri != null && photo.lumoUri != null
+    var showRawVariant by remember(photo.id) { mutableStateOf(false) }
     var showUnblurred by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var zoomScale by remember { mutableFloatStateOf(1f) }
@@ -210,10 +213,11 @@ fun GalleryPreviewScreen(
                                 }
                         )
                     } else {
-                        val displayUri = if (showUnblurred && photo.unblurredUri != null) {
-                            photo.unblurredUri
-                        } else {
-                            photo.previewUri
+                        val displayUri = when {
+                            showUnblurred && photo.unblurredUri != null -> photo.unblurredUri
+                            hasRawLumoPair && showRawVariant -> photo.rawPortraitUri!!
+                            hasRawLumoPair -> photo.lumoUri!!
+                            else -> photo.previewUri
                         }
                         AsyncImage(
                             model = displayUri,
@@ -231,7 +235,13 @@ fun GalleryPreviewScreen(
                 }
             }
 
-            // Top bar: Floating back button + compare toggle + delete
+            val activeShareUri: Uri = when {
+                hasRawLumoPair && showRawVariant -> photo.rawPortraitUri!!
+                hasRawLumoPair -> photo.lumoUri!!
+                else -> photo.previewUri
+            }
+
+            // Top bar: Floating back button + RAW/LUMO badge/toggle + delete
             Row(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -258,39 +268,88 @@ fun GalleryPreviewScreen(
                     }
                 }
 
-                // Metadata & Job State badge
+                // Metadata & Job State badge (or interactive RAW | LUMO toggle capsule when paired!)
                 val badgeBg = when (photo.jobState) {
                     CaptureJobState.FAILED -> Color(0xFF8C1E1A)
                     CaptureJobState.PROCESSING, CaptureJobState.PREVIEW_READY, CaptureJobState.FINAL_SAVING, CaptureJobState.RETRYING -> Color(0xFF1D3F66)
                     else -> null
                 }
-                LiquidGlassCapsule(darkChrome = colors.isDark, accentTint = badgeBg) {
-                    val label = when (photo.jobState) {
-                        CaptureJobState.FAILED -> "FAILED · DNG SAFE"
-                        CaptureJobState.RAW_SAVED, CaptureJobState.PROCESSING, CaptureJobState.RETRYING -> "RENDERING PORTRAIT..."
-                        CaptureJobState.PREVIEW_READY -> "PREVIEW · FINALIZING..."
-                        CaptureJobState.FINAL_SAVING -> "SAVING FINAL..."
-                        CaptureJobState.CAPTURED -> "CAPTURED"
-                        CaptureJobState.COMPLETED -> buildString {
-                            if (photo.dngUri != null) append("DNG")
-                            if (photo.dngUri != null && !photo.mimeType.contains("dng")) append(" + ")
-                            val resBadge = photo.resolutionClass?.badge
-                            if (resBadge != null) append(resBadge)
-                            else if (!photo.mimeType.contains("dng")) append("NEUTRAL")
-                            if (photo.isPortrait) append(" · 3x")
-                        }.ifEmpty { "NEUTRAL" }
+                if (photo.jobState == CaptureJobState.COMPLETED && hasRawLumoPair) {
+                    LiquidGlassCapsule(darkChrome = colors.isDark) {
+                        Row(
+                            modifier = Modifier.padding(3.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            LiquidGlassCapsule(
+                                darkChrome = showRawVariant,
+                                active = showRawVariant,
+                                accentTint = if (showRawVariant) Color(0xFF1E3A5F) else null,
+                                modifier = Modifier.springPressClickable(pressedScale = 0.94f) {
+                                    useLiveBokehPreview = false
+                                    showUnblurred = false
+                                    showRawVariant = true
+                                }
+                            ) {
+                                BasicText(
+                                    text = "RAW",
+                                    style = typo.capsuleLabel.copy(
+                                        color = if (showRawVariant) Color.White else colors.secondaryText
+                                    ),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                )
+                            }
+                            LiquidGlassCapsule(
+                                darkChrome = !showRawVariant,
+                                active = !showRawVariant,
+                                accentTint = if (!showRawVariant) Color(0xFF7A5612) else null,
+                                modifier = Modifier.springPressClickable(pressedScale = 0.94f) {
+                                    useLiveBokehPreview = false
+                                    showUnblurred = false
+                                    showRawVariant = false
+                                }
+                            ) {
+                                BasicText(
+                                    text = "LUMO",
+                                    style = typo.capsuleLabel.copy(
+                                        color = if (!showRawVariant) Color(0xFFF6D365) else colors.secondaryText
+                                    ),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
                     }
-                    BasicText(
-                        text = label,
-                        style = typo.capsuleLabel.copy(
-                            color = if (badgeBg != null) Color.White else colors.primaryText
-                        ),
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
-                    )
+                } else {
+                    LiquidGlassCapsule(darkChrome = colors.isDark, accentTint = badgeBg) {
+                        val label = when (photo.jobState) {
+                            CaptureJobState.FAILED -> if (photo.dngUri != null) "FAILED · DNG SAFE" else "FAILED"
+                            CaptureJobState.RAW_SAVED, CaptureJobState.PROCESSING, CaptureJobState.RETRYING -> "RENDERING PORTRAIT..."
+                            CaptureJobState.PREVIEW_READY -> "PREVIEW · FINALIZING..."
+                            CaptureJobState.FINAL_SAVING -> "SAVING FINAL..."
+                            CaptureJobState.CAPTURED -> "CAPTURED"
+                            CaptureJobState.COMPLETED -> buildString {
+                                if (photo.dngUri != null) append("DNG + ")
+                                when {
+                                    photo.lumoUri != null && photo.rawPortraitUri != null -> append("RAW + LUMO")
+                                    photo.lumoUri != null -> append("LUMO")
+                                    photo.rawPortraitUri != null -> append("RAW PORTRAIT")
+                                    else -> append(photo.resolutionClass?.badge ?: if (!photo.mimeType.contains("dng")) "NEUTRAL" else "DNG")
+                                }
+                                if (photo.isPortrait) append(" · 3x")
+                            }.ifEmpty { "RAW + LUMO" }
+                        }
+                        BasicText(
+                            text = label,
+                            style = typo.capsuleLabel.copy(
+                                color = if (badgeBg != null) Color.White else colors.primaryText
+                            ),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                        )
+                    }
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (photo.unblurredUri != null) {
+                    if (photo.unblurredUri != null && !hasRawLumoPair) {
                         LiquidGlassSurface(
                             modifier = Modifier
                                 .size(44.dp)
@@ -360,7 +419,7 @@ fun GalleryPreviewScreen(
                                 text = photo.failureReason ?: if (photo.dngUri != null) {
                                     "Portrait render failed (DNG safe)"
                                 } else {
-                                    "Portrait render failed (DNG not saved)"
+                                    "Portrait render failed (Flat DNG off)"
                                 },
                                 style = typo.microTelemetry.copy(color = Color.White.copy(alpha = 0.9f)),
                                 modifier = Modifier.weight(1f).padding(end = 10.dp)
@@ -453,8 +512,14 @@ fun GalleryPreviewScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     if (details.isNotEmpty()) {
+                        val variantPrefix = when {
+                            hasRawLumoPair && showRawVariant -> "RAW PORTRAIT  ·  "
+                            hasRawLumoPair -> "LUMO COLOR  ·  "
+                            showUnblurred -> "FLAT UNBLURRED  ·  "
+                            else -> ""
+                        }
                         BasicText(
-                            text = if (showUnblurred) "FLAT UNBLURRED  ·  $details" else details,
+                            text = "$variantPrefix$details",
                             style = typo.microTelemetry.copy(color = colors.secondaryText)
                         )
                     }
@@ -480,7 +545,7 @@ fun GalleryPreviewScreen(
                         modifier = Modifier
                             .weight(1f)
                             .height(50.dp)
-                            .springPressClickable(pressedScale = 0.95f) { onOpenLightroom(photo) },
+                            .springPressClickable(pressedScale = 0.95f) { onOpenLightroom(photo, activeShareUri) },
                         darkChrome = true,
                         accentTint = Color(0xFF10243C)
                     ) {
@@ -495,8 +560,14 @@ fun GalleryPreviewScreen(
                                 colorFilter = ColorFilter.tint(Color(0xFF69C2FF)),
                                 modifier = Modifier.size(18.dp)
                             )
+                            val lrLabel = when {
+                                hasRawLumoPair && showRawVariant -> "  Grade RAW in Lightroom"
+                                hasRawLumoPair -> "  Open LUMO in Lightroom"
+                                photo.dngUri != null -> "  Open DNG in Lightroom"
+                                else -> "  Open in Lightroom"
+                            }
                             BasicText(
-                                text = if (photo.dngUri != null) "  Open DNG in Lightroom" else "  Open in Editor",
+                                text = lrLabel,
                                 style = typo.capsuleLabel.copy(color = Color.White)
                             )
                         }
@@ -505,7 +576,7 @@ fun GalleryPreviewScreen(
                     LiquidGlassCapsule(
                         modifier = Modifier
                             .height(50.dp)
-                            .springPressClickable(pressedScale = 0.94f) { onOpenGallery(photo) },
+                            .springPressClickable(pressedScale = 0.94f) { onOpenGallery(photo, activeShareUri) },
                         darkChrome = colors.isDark
                     ) {
                         Row(

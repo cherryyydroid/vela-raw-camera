@@ -62,4 +62,38 @@ object FocusCoordinateMapper {
         val ry = (0.5f + (tapNormY - 0.5f) * ratio).coerceIn(0.04f, 0.96f)
         return rx to ry
     }
+
+    /**
+     * Rotates portrait-locked viewfinder tap coordinates `[0..1] × [0..1]` into the captured
+     * upright image coordinate system across all 4 physical orientations (`Surface.ROTATION_*`).
+     */
+    fun mapDisplayTapToCapturedUpright(
+        tapNormX: Float,
+        tapNormY: Float,
+        surfaceRotation: Int
+    ): Pair<Float, Float> {
+        val u = tapNormX.coerceIn(0.02f, 0.98f)
+        val v = tapNormY.coerceIn(0.02f, 0.98f)
+        return when (surfaceRotation) {
+            android.view.Surface.ROTATION_90 -> v to (1f - u)
+            android.view.Surface.ROTATION_180 -> (1f - u) to (1f - v)
+            android.view.Surface.ROTATION_270 -> (1f - v) to u
+            else -> u to v
+        }
+    }
+
+    /**
+     * Full tap-coordinate pipeline for EdgeSAM prompts: applies active 2x/3x ROI zoom ratio
+     * around center and rotates from portrait UI space into captured upright image coordinates.
+     */
+    fun previewTapToEdgeSamUpright(
+        tapNormX: Float,
+        tapNormY: Float,
+        previewZoom: Float,
+        targetCropMultiplier: Float,
+        surfaceRotation: Int
+    ): Pair<Float, Float> {
+        val (rx, ry) = previewTapToPortraitRoi(tapNormX, tapNormY, previewZoom, targetCropMultiplier)
+        return mapDisplayTapToCapturedUpright(rx, ry, surfaceRotation)
+    }
 }

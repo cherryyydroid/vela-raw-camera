@@ -46,7 +46,12 @@ class PortraitDepthEngine(context: Context? = null) {
         val segmentationMs: Long = 0L,
         val guidedFilterMs: Long = 0L,
         val cocMs: Long = 0L,
-        val backendLabel: String = "CPU"
+        val backendLabel: String = "CPU",
+        val usedEdgeSam: Boolean = false,
+        val edgeSamMs: Long = 0L,
+        val edgeSamTelemetry: String = "Fallback (ML Kit)",
+        val positivePromptNorm: Pair<Float, Float>? = null,
+        val negativePromptsNorm: List<Pair<Float, Float>> = emptyList()
     ) {
         /**
          * Exports a smooth continuous 8-bit grayscale focus-plane proximity map where
@@ -83,7 +88,12 @@ class PortraitDepthEngine(context: Context? = null) {
         val guidedFilterMs: Long,
         val engineTelemetry: String,
         val backendLabel: String,
-        val faceBounds: IntArray?
+        val faceBounds: IntArray?,
+        val usedEdgeSam: Boolean = false,
+        val edgeSamMs: Long = 0L,
+        val edgeSamTelemetry: String = "Fallback (ML Kit)",
+        val positivePromptNorm: Pair<Float, Float>? = null,
+        val negativePromptsNorm: List<Pair<Float, Float>> = emptyList()
     )
 
     private val cacheLock = Any()
@@ -96,8 +106,14 @@ class PortraitDepthEngine(context: Context? = null) {
     private val monocularEstimator: MonocularDepthEstimator? =
         context?.let { MonocularDepthEstimator(it.applicationContext) }
 
+    private val edgeSamSegmenter: EdgeSamSegmenter? =
+        context?.let { EdgeSamSegmenter(it.applicationContext) }
+
     val modelStatus: StateFlow<MonocularDepthEstimator.EngineStatus>?
         get() = monocularEstimator?.status
+
+    val edgeSamStatus: StateFlow<EdgeSamSegmenter.EngineStatus>?
+        get() = edgeSamSegmenter?.status
 
     private val segmenter by lazy {
         val options = SubjectSegmenterOptions.Builder()
@@ -107,6 +123,7 @@ class PortraitDepthEngine(context: Context? = null) {
     }
 
     suspend fun warmupDepthModel(): MonocularDepthEstimator.EngineStatus? {
+        edgeSamSegmenter?.warmupAndReportStatus()
         return monocularEstimator?.warmupAndReportStatus()
     }
 
@@ -171,35 +188,84 @@ class PortraitDepthEngine(context: Context? = null) {
             val depthInfMs = monoDepth?.inferenceMs ?: 0L
             val backendLabel = monoDepth?.backendLabel ?: (monocularEstimator?.currentBackendLabel ?: "CPU")
 
-            // (b) ML Kit human/subject confidence mask.
+            // (b) Smooth monocular depth first so EdgeSAM can pick accurate negative background prompts.
+            val tGuidedDepth0 = System.nanoTime()
+            val smoothDepth: FloatArray? = if (monoDepth != null) {
+                GuidedFilterRefiner.refine(
+                    guideBitmap = workBitmap,
+                    rawMask = monoDepth.values,
+                    width = w,
+                    height = h,
+                    strength = 1.0f,
+                    radiusOverride = 14,
+                    epsOverride = 0.008f
+                )
+            } else null
+            val guidedDepthMs = ((System.nanoTime() - tGuidedDepth0) / 1_000_000L).coerceAtLeast(0L)
+
+            val faceBounds = findPrimaryFaceBounds(workBitmap, w, h)
+            val promptNorm = tapFocusNorm?.let { (tx, ty) ->
+                tx.coerceIn(0.04f, 0.96f) to ty.coerceIn(0.04f, 0.96f)
+            } ?: EdgeSamSegmenter.selectAutoPromptPoint(faceBounds, smoothDepth, w, h)
+
+            // (c) Primary: Universal Tap-to-Focus EdgeSAM 3x ONNX; Fallback: ML Kit Subject Segmentation.
             val tSeg0 = System.nanoTime()
+            var usedEdgeSam = false
+            var edgeSamMs = 0L
+            var negPrompts: List<Pair<Float, Float>> = emptyList()
             var usedMlKit = false
-            val rawSegMask: FloatArray? = runCatching {
-                val input = InputImage.fromBitmap(workBitmap, 0)
-                val result = segmenter.process(input).await()
-                val maskBuf = result.foregroundConfidenceMask ?: return@runCatching null
-                maskBuf.rewind()
-                val arr = FloatArray(w * h)
-                val limit = minOf(arr.size, maskBuf.remaining())
+            var rawSegMask: FloatArray? = null
+
+            val edgeOut = edgeSamSegmenter?.segmentWithPrompt(
+                uprightBitmap = workBitmap,
+                positivePromptNorm = promptNorm,
+                depthMap = smoothDepth,
+                depthW = w,
+                depthH = h,
+                targetW = w,
+                targetH = h
+            )
+            if (edgeOut != null) {
+                val mask = edgeOut.probabilityMask
                 var sum = 0f
-                for (i in 0 until limit) {
-                    val v = maskBuf.get().coerceIn(0f, 1f)
-                    arr[i] = v
-                    sum += v
+                for (v in mask) sum += v
+                val mean = sum / mask.size.coerceAtLeast(1)
+                if (mean in 0.015f..0.95f) {
+                    usedEdgeSam = true
+                    edgeSamMs = edgeOut.inferenceMs
+                    negPrompts = edgeOut.negativePromptsNorm
+                    rawSegMask = mask
                 }
-                val mean = sum / arr.size.coerceAtLeast(1)
-                if (mean in 0.025f..0.94f) {
-                    usedMlKit = true
-                    arr
-                } else {
-                    null
-                }
-            }.getOrNull()
+            }
+
+            if (!usedEdgeSam) {
+                rawSegMask = runCatching {
+                    val input = InputImage.fromBitmap(workBitmap, 0)
+                    val result = segmenter.process(input).await()
+                    val maskBuf = result.foregroundConfidenceMask ?: return@runCatching null
+                    maskBuf.rewind()
+                    val arr = FloatArray(w * h)
+                    val limit = minOf(arr.size, maskBuf.remaining())
+                    var sum = 0f
+                    for (i in 0 until limit) {
+                        val v = maskBuf.get().coerceIn(0f, 1f)
+                        arr[i] = v
+                        sum += v
+                    }
+                    val mean = sum / arr.size.coerceAtLeast(1)
+                    if (mean in 0.025f..0.94f) {
+                        usedMlKit = true
+                        arr
+                    } else {
+                        null
+                    }
+                }.getOrNull()
+            }
             val segMs = ((System.nanoTime() - tSeg0) / 1_000_000L).coerceAtLeast(0L)
 
-            // (c) RGB-guided filtering for hair/glasses matte AND smooth consistent depth planes.
-            val tGuided0 = System.nanoTime()
-            val refinedMatte: FloatArray? = if (usedMlKit && rawSegMask != null) {
+            // (d) RGB Fast Guided Filter refinement for hair-strand / mirror-stalk / leaf / object edges.
+            val tGuidedMatte0 = System.nanoTime()
+            val refinedMatte: FloatArray? = if (rawSegMask != null && (usedEdgeSam || usedMlKit)) {
                 GuidedFilterRefiner.refine(
                     guideBitmap = workBitmap,
                     rawMask = rawSegMask,
@@ -211,26 +277,19 @@ class PortraitDepthEngine(context: Context? = null) {
                 null
             }
 
-            val smoothDepth: FloatArray? = if (usedMono && monoDepth != null) {
-                GuidedFilterRefiner.refine(
-                    guideBitmap = workBitmap,
-                    rawMask = monoDepth.values,
-                    width = w,
-                    height = h,
-                    strength = 1.0f,
-                    radiusOverride = 14,
-                    epsOverride = 0.008f
-                )
-            } else null
-
             val depthConf: FloatArray? = if (smoothDepth != null && monoDepth != null) {
                 estimateDepthConfidence(monoDepth.values, smoothDepth, refinedMatte, w, h)
             } else null
-            val guidedMs = ((System.nanoTime() - tGuided0) / 1_000_000L).coerceAtLeast(0L)
+            val guidedMs = guidedDepthMs + ((System.nanoTime() - tGuidedMatte0) / 1_000_000L).coerceAtLeast(0L)
 
-            val faceBounds = findPrimaryFaceBounds(workBitmap, w, h)
             val telemetryLabel = monocularEstimator?.status?.value?.formatTelemetry()
                 ?: if (usedMlKit) "Fallback (ML Kit)" else "Fallback (ML Kit) · No neural model"
+            val edgeTelemetry = if (usedEdgeSam) {
+                edgeSamSegmenter?.status?.value?.formatTelemetry() ?: "EdgeSAM 3x (ONNX)"
+            } else {
+                val base = edgeSamSegmenter?.status?.value?.detail ?: "Unavailable"
+                "Fallback (ML Kit) · $base"
+            }
 
             val cached = CachedInference(
                 width = w,
@@ -247,7 +306,12 @@ class PortraitDepthEngine(context: Context? = null) {
                 guidedFilterMs = guidedMs,
                 engineTelemetry = telemetryLabel,
                 backendLabel = backendLabel,
-                faceBounds = faceBounds
+                faceBounds = faceBounds,
+                usedEdgeSam = usedEdgeSam,
+                edgeSamMs = edgeSamMs,
+                edgeSamTelemetry = edgeTelemetry,
+                positivePromptNorm = promptNorm,
+                negativePromptsNorm = negPrompts
             )
 
             if (cacheKey != null) {
@@ -371,7 +435,12 @@ class PortraitDepthEngine(context: Context? = null) {
             segmentationMs = cached.segmentationMs,
             guidedFilterMs = cached.guidedFilterMs,
             cocMs = cocMs,
-            backendLabel = cached.backendLabel
+            backendLabel = cached.backendLabel,
+            usedEdgeSam = cached.usedEdgeSam,
+            edgeSamMs = cached.edgeSamMs,
+            edgeSamTelemetry = cached.edgeSamTelemetry,
+            positivePromptNorm = cached.positivePromptNorm,
+            negativePromptsNorm = cached.negativePromptsNorm
         )
     }
 
@@ -573,6 +642,7 @@ class PortraitDepthEngine(context: Context? = null) {
     fun close() {
         synchronized(cacheLock) { inferenceCache.clear() }
         runCatching { segmenter.close() }
+        edgeSamSegmenter?.close()
         monocularEstimator?.close()
     }
 }

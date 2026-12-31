@@ -56,7 +56,14 @@ object PortraitDiagnosticLab {
         val subjectConfBmp: Bitmap?,
         val alphaMatteBmp: Bitmap?,
         val focalPlaneBmp: Bitmap?,
-        val cocBmp: Bitmap?
+        val cocBmp: Bitmap?,
+        val usedEdgeSam: Boolean = false,
+        val edgeSamTelemetry: String = "Fallback (ML Kit)",
+        val positivePromptNorm: Pair<Float, Float>? = null,
+        val negativePromptsNorm: List<Pair<Float, Float>> = emptyList(),
+        val wbGridTelemetry: String = "48-zone (6×8) · Neutral",
+        val rawOutputInfo: String? = null,
+        val lumoOutputInfo: String? = null
     )
 
     private val _latest = MutableStateFlow<Snapshot?>(null)
@@ -74,7 +81,10 @@ object PortraitDiagnosticLab {
         fallbackReason: String?,
         appliedAperture: Float,
         orientationSummary: String,
-        timings: RenderStageTimings
+        timings: RenderStageTimings,
+        wbGridTelemetry: String = "48-zone (6×8) · Neutral",
+        rawOutputInfo: String? = null,
+        lumoOutputInfo: String? = null
     ) = withContext(Dispatchers.Default) {
         val prev = _latest.value
         val maxDiagEdge = 640
@@ -123,7 +133,14 @@ object PortraitDiagnosticLab {
             subjectConfBmp = subjectConfBmp,
             alphaMatteBmp = alphaMatteBmp,
             focalPlaneBmp = focalPlaneBmp,
-            cocBmp = cocBmp
+            cocBmp = cocBmp,
+            usedEdgeSam = depth.usedEdgeSam,
+            edgeSamTelemetry = depth.edgeSamTelemetry,
+            positivePromptNorm = depth.positivePromptNorm,
+            negativePromptsNorm = depth.negativePromptsNorm,
+            wbGridTelemetry = wbGridTelemetry,
+            rawOutputInfo = rawOutputInfo,
+            lumoOutputInfo = lumoOutputInfo
         )
         _latest.value = snap
 

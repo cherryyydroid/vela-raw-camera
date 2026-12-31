@@ -69,7 +69,7 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
     private val _captureMode = MutableStateFlow(CaptureMode.PHOTO)
     val captureMode: StateFlow<CaptureMode> = _captureMode.asStateFlow()
 
-    private val _formatMode = MutableStateFlow(FormatMode.RAW_PLUS_NEUTRAL)
+    private val _formatMode = MutableStateFlow(FormatMode.RAW_PLUS_LUMO)
     val formatMode: StateFlow<FormatMode> = _formatMode.asStateFlow()
 
     private val _focalPreset = MutableStateFlow(FocalPreset.WIDE_1X)
@@ -108,11 +108,19 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
     private val _depthEngineTelemetry = MutableStateFlow("Neural (Depth Anything V2 Small Q8) · Checking...")
     val depthEngineTelemetry: StateFlow<String> = _depthEngineTelemetry.asStateFlow()
 
+    private val _edgeSamTelemetry = MutableStateFlow("EdgeSAM 3x (ONNX) · Checking...")
+    val edgeSamTelemetry: StateFlow<String> = _edgeSamTelemetry.asStateFlow()
+
     init {
         refreshLatestPhoto()
         viewModelScope.launch {
             depthEngine.modelStatus?.collect { status ->
                 _depthEngineTelemetry.value = status.formatTelemetry()
+            }
+        }
+        viewModelScope.launch {
+            depthEngine.edgeSamStatus?.collect { status ->
+                _edgeSamTelemetry.value = status.formatTelemetry()
             }
         }
         viewModelScope.launch {
@@ -208,9 +216,9 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun cycleFormatMode() {
         val next = when (_formatMode.value) {
-            FormatMode.RAW_DNG -> FormatMode.RAW_PLUS_NEUTRAL
-            FormatMode.RAW_PLUS_NEUTRAL -> FormatMode.MAX_64MP
-            FormatMode.MAX_64MP -> FormatMode.RAW_DNG
+            FormatMode.RAW_PLUS_LUMO -> FormatMode.RAW_NEUTRAL
+            FormatMode.RAW_NEUTRAL -> FormatMode.LUMO_ONLY
+            FormatMode.LUMO_ONLY -> FormatMode.RAW_PLUS_LUMO
         }
         _formatMode.value = next
         pushCameraConfig(settings.value)
@@ -330,13 +338,17 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
         val targetRes = s.outputResolution
 
         val usingRaw = cameraEngine.isUsingRawPrimary()
-        val wantRaw = isPortrait || usingRaw || format == FormatMode.RAW_DNG || format == FormatMode.RAW_PLUS_NEUTRAL || s.dualSaveRawAndNeutral
-        val wantNeutral = isPortrait || format == FormatMode.RAW_PLUS_NEUTRAL || format == FormatMode.MAX_64MP || s.dualSaveRawAndNeutral
+        // Flat .dng saving is strictly OFF by default (only enabled when user toggles Save Flat DNG).
+        val saveFlatDng = s.saveFlatDng
+        val wantNeutral = true
 
-        // Sabre-style MFSR burst sizing: 6 frames for 16MP/24MP (Default), 8 frames for 32MP Ultra SR.
+        // Deep HDR+ Bayer Drizzle burst sizing:
+        //   16MP / 24MP: 8 normal + 2 short (-1.5 EV highlight protection) = 10 RAW frames
+        //   32MP Ultra:  10 normal + 2 short (-1.5 EV highlight protection) = 12 RAW frames
+        val useHdrBurst = usingRaw && (isPortrait || s.multiFrameDetailMerge || targetRes != com.velaraw.camera.data.OutputResolution.NATIVE_16MP)
+        val hdrShortFrames = if (useHdrBurst) 2 else 0
         val burstCount = when {
-            usingRaw && wantNeutral && (isPortrait || s.multiFrameDetailMerge || targetRes != com.velaraw.camera.data.OutputResolution.NATIVE_16MP) ->
-                if (targetRes == com.velaraw.camera.data.OutputResolution.ULTRA_SR_32MP) 8 else 6
+            useHdrBurst -> if (targetRes == com.velaraw.camera.data.OutputResolution.ULTRA_SR_32MP) 12 else 10
             usingRaw -> 1
             isPortrait && cameraEngine.isPortraitNative64MpAvailable() -> 1
             isPortrait -> 4
@@ -354,11 +366,12 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                     prefix = if (isPortrait) "VELA_PORTRAIT" else "VELA"
                 )
                 val output = cameraEngine.captureStill(
-                    wantRaw = wantRaw,
+                    wantRaw = saveFlatDng,
                     wantNeutral = wantNeutral,
                     burstCount = burstCount,
+                    hdrShortFrameCount = hdrShortFrames,
                     spoolDir = if (usingRaw) spoolDir else null,
-                    dngWriter = if (wantRaw && usingRaw) {
+                    dngWriter = if (saveFlatDng && usingRaw) {
                         { rawImage, chars, result, rotDeg ->
                             mediaRepo.saveDngWithResult(baseName) { out ->
                                 RawCaptureProcessor.writeDngFromImage(
@@ -378,13 +391,13 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                var dngSaved = output.dngSaved && output.dngUri != null
+                var dngSaved = saveFlatDng && output.dngSaved && output.dngUri != null
                 var savedDngUri: Uri? = output.dngUri.takeIf { dngSaved }
-                var dngSaveError: String? = output.dngSaveError
+                var dngSaveError: String? = if (saveFlatDng) output.dngSaveError else null
                 var rawSaveMs = output.rawSaveMs
 
-                // Fallback DNG save ONLY when live Image dngWriter did not run (e.g., non-spool rawFrames path).
-                if (!dngSaved && wantRaw && output.rawFrames.isNotEmpty() && output.captureResult != null && output.rawSize != null) {
+                // Fallback DNG save ONLY when user enabled Save Flat DNG and live Image dngWriter did not run.
+                if (saveFlatDng && !dngSaved && output.rawFrames.isNotEmpty() && output.captureResult != null && output.rawSize != null) {
                     val tRaw0 = System.nanoTime()
                     val mergedRaw = withContext(Dispatchers.Default) {
                         if (output.rawFrames.size > 1) {
@@ -411,14 +424,15 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                     rawSaveMs = ((System.nanoTime() - tRaw0) / 1_000_000L).coerceAtLeast(1L)
                 }
 
-                // 2. Primary Sabre-style Bayer MFSR path (Photo & Portrait) via Android 14 foreground WorkManager!
-                if (output.rawFrameFiles.isNotEmpty() && output.rawMetadata != null && wantNeutral) {
+                // 2. Primary Sabre-style Deep HDR+ Bayer MFSR + EdgeSAM + LUMO path!
+                if (output.rawFrameFiles.isNotEmpty() && output.rawMetadata != null) {
                     val mappedTap = lastTapFocusNorm?.let { (tx, ty) ->
-                        FocusCoordinateMapper.previewTapToPortraitRoi(
+                        FocusCoordinateMapper.previewTapToEdgeSamUpright(
                             tapNormX = tx,
                             tapNormY = ty,
                             previewZoom = lastTapFocusPreviewZoom,
-                            targetCropMultiplier = activePreset.multiplier
+                            targetCropMultiplier = activePreset.multiplier,
+                            surfaceRotation = output.surfaceRotation
                         )
                     }
                     val isBacklit = output.sceneStats.skyP90 > 0.80f && output.sceneStats.subjectMidtoneP50 < 0.38f
@@ -429,6 +443,8 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                         rawMetadata = output.rawMetadata,
                         isPortrait = isPortrait,
                         outputResolution = targetRes,
+                        formatMode = format,
+                        saveFlatDng = saveFlatDng,
                         isBacklitScene = isBacklit,
                         dngUri = savedDngUri,
                         dngSaved = dngSaved,
@@ -449,52 +465,29 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                         captureWallMs = output.captureWallMs,
                         rawSaveMs = rawSaveMs
                     )
-                    _lastCaptureToast.value = if (dngSaved && savedDngUri != null) {
-                        "DNG saved · Merging ${output.rawFrameFiles.size}× RAW → ${targetRes.shortLabel}..."
-                    } else {
+                    val modeTag = if (isPortrait) "RAW + LUMO ${targetRes.shortLabel}" else targetRes.shortLabel
+                    _lastCaptureToast.value = if (saveFlatDng && !dngSaved) {
                         "DNG FAILED (${dngSaveError ?: "unknown"}) · Merging ${output.rawFrameFiles.size}× RAW..."
+                    } else if (saveFlatDng) {
+                        "DNG saved · Merging ${output.rawFrameFiles.size}× RAW → $modeTag..."
+                    } else {
+                        "HDR+ ${output.rawFrameFiles.size}× RAW captured · Rendering $modeTag..."
                     }
                     return@launch
                 }
 
-                // Clean up unused spool directory if RAW-only or JPEG fallback path runs.
+                // Clean up unused spool directory if JPEG fallback path runs.
                 withContext(Dispatchers.IO) { spoolDir.deleteRecursively() }
 
-                // 3. RAW-only mode: report immediately.
-                if (!wantNeutral) {
-                    if (dngSaved && savedDngUri != null) {
-                        _lastCaptureToast.value = "Linear DNG saved"
-                        _lastPhoto.value = CapturedPhoto(
-                            id = System.currentTimeMillis(),
-                            displayName = baseName,
-                            previewUri = savedDngUri,
-                            dngUri = savedDngUri,
-                            mimeType = "image/x-adobe-dng",
-                            width = output.rawSize?.width ?: 0,
-                            height = output.rawSize?.height ?: 0,
-                            dateTakenMs = System.currentTimeMillis(),
-                            iso = output.appliedIso,
-                            exposureTimeNs = output.appliedExposureNs,
-                            apertureLabel = "f/1.7",
-                            focalEquivMm = activePreset.equivMm,
-                            isPortrait = false,
-                            jobState = CaptureJobState.COMPLETED,
-                            resolutionClass = ResolutionClass.NATIVE_16MP_BINNED
-                        )
-                    } else {
-                        _lastCaptureToast.value = "DNG FAILED: ${dngSaveError ?: "unknown error"}"
-                    }
-                    return@launch
-                }
-
-                // 4. Portrait JPEG fallback (strictly only when HAL rejects RAW_SENSOR).
-                if (isPortrait && wantNeutral && output.jpegFrames.isNotEmpty()) {
+                // 3. Portrait JPEG fallback (strictly only when HAL rejects RAW_SENSOR).
+                if (isPortrait && output.jpegFrames.isNotEmpty()) {
                     val mappedTap = lastTapFocusNorm?.let { (tx, ty) ->
-                        FocusCoordinateMapper.previewTapToPortraitRoi(
+                        FocusCoordinateMapper.previewTapToEdgeSamUpright(
                             tapNormX = tx,
                             tapNormY = ty,
                             previewZoom = lastTapFocusPreviewZoom,
-                            targetCropMultiplier = activePreset.multiplier
+                            targetCropMultiplier = activePreset.multiplier,
+                            surfaceRotation = output.surfaceRotation
                         )
                     }
                     jobManager.enqueuePortraitJob(
@@ -503,6 +496,8 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                         dngUri = savedDngUri,
                         dngSaved = dngSaved,
                         dngSaveError = dngSaveError,
+                        saveFlatDng = saveFlatDng,
+                        formatMode = format,
                         iso = output.appliedIso,
                         exposureTimeNs = output.appliedExposureNs,
                         aperture = apertureVal,
@@ -523,11 +518,11 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                // 5. Normal Photo JPEG fallback (strictly only when HAL rejects RAW_SENSOR).
+                // 4. Normal Photo JPEG fallback (strictly only when HAL rejects RAW_SENSOR).
                 var savedPreviewUri: Uri? = null
                 var finalW = output.rawSize?.width ?: 0
                 var finalH = output.rawSize?.height ?: 0
-                if (wantNeutral && output.jpegFrames.isNotEmpty()) {
+                if (output.jpegFrames.isNotEmpty()) {
                     val decodedBitmaps = withContext(Dispatchers.Default) {
                         val maxDecodeEdge = if (output.usedMaxRes) 8192 else 4624
                         output.jpegFrames.mapNotNull { bytes ->
@@ -615,9 +610,9 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun openInLightroom(context: Context, photo: CapturedPhoto) {
-        val targetUri = photo.dngUri ?: photo.previewUri
-        val targetMime = if (photo.dngUri != null) "image/x-adobe-dng" else photo.mimeType
+    fun openInLightroom(context: Context, photo: CapturedPhoto, selectedUri: Uri? = null) {
+        val targetUri = selectedUri ?: photo.rawPortraitUri ?: photo.dngUri ?: photo.lumoUri ?: photo.previewUri
+        val targetMime = if (targetUri == photo.dngUri) "image/x-adobe-dng" else photo.mimeType
 
         val lrIntent = Intent(Intent.ACTION_EDIT).apply {
             setDataAndType(targetUri, targetMime)
@@ -633,14 +628,15 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
             }
             val chooser = Intent.createChooser(sendIntent, "Open in Lightroom / Editor")
             runCatching { context.startActivity(chooser) }.onFailure {
-                Toast.makeText(context, "No DNG editor app found", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "No editor app found", Toast.LENGTH_SHORT).show()
             }
         }
     }
 
-    fun openInGallery(context: Context, photo: CapturedPhoto) {
+    fun openInGallery(context: Context, photo: CapturedPhoto, selectedUri: Uri? = null) {
+        val targetUri = selectedUri ?: photo.previewUri
         val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(photo.previewUri, photo.mimeType)
+            setDataAndType(targetUri, photo.mimeType)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         val chooser = Intent.createChooser(viewIntent, "Open in Lumen Gallery")

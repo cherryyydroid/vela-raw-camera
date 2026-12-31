@@ -16,9 +16,9 @@ enum class CaptureMode(val label: String) {
  * Top-bar format selector modes.
  */
 enum class FormatMode(val shortLabel: String, val displayLabel: String) {
-    RAW_DNG("RAW", "RAW (DNG)"),
-    RAW_PLUS_NEUTRAL("RAW+", "RAW + NEUTRAL"),
-    MAX_64MP("64MP", "64MP MAX")
+    RAW_PLUS_LUMO("RAW+LUMO", "RAW + LUMO"),
+    RAW_NEUTRAL("RAW", "RAW NEUTRAL"),
+    LUMO_ONLY("LUMO", "LUMO COLOR")
 }
 
 /**
@@ -113,6 +113,7 @@ data class VelaSettings(
     val defaultAperture: Float = 2.0f,
     val edgeRefinementStrength: Float = 0.78f,
     val saveDepthMap: Boolean = false,
+    val saveFlatDng: Boolean = false,
     val clearChem: ClearChemConfig = ClearChemConfig()
 )
 
@@ -215,7 +216,13 @@ data class RenderStageTimings(
     val thermalStatusLabel: String = "Nominal",
     val depthBackendLabel: String = "Unknown",
     val framesMerged: Int = 0,
-    val framesRejected: Int = 0
+    val framesRejected: Int = 0,
+    val hdrShortFramesMerged: Int = 0,
+    val psfDeconvMs: Long = 0L,
+    val chromaDenoiseMs: Long = 0L,
+    val microContrastMs: Long = 0L,
+    val edgeSamMs: Long = 0L,
+    val lumoGradeMs: Long = 0L
 )
 
 /**
@@ -243,6 +250,8 @@ data class CapturedPhoto(
     val displayName: String,
     val previewUri: Uri,
     val dngUri: Uri? = null,
+    val rawPortraitUri: Uri? = null,
+    val lumoUri: Uri? = null,
     val unblurredUri: Uri? = null,
     val depthUri: Uri? = null,
     val mimeType: String,

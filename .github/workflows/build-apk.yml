@@ -36,7 +36,7 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x ./gradlew
 
-      - name: Verify offline monocular depth model asset
+      - name: Verify offline monocular depth & EdgeSAM 3x model assets
         run: |
           MODEL="app/src/main/assets/depth_anything_v2_small_q8.onnx"
           EXPECTED="fcf51f1b230362b28690bb9d1809bf0431f29cad20534e3f589bd7285547f20d"
@@ -46,6 +46,23 @@ jobs:
               "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx"
           fi
           echo "$EXPECTED  $MODEL" | sha256sum -c -
+
+          mkdir -p app/src/main/assets/models
+          ENC="app/src/main/assets/models/edge_sam_3x_encoder.onnx"
+          ENC_SHA="719a498cf5b3fe9be9f01ee513e13d3915f9028aa4f23dfd30eaaa0a17143159"
+          if [ ! -f "$ENC" ]; then
+            curl -fsSL --retry 3 -o "$ENC" \
+              "https://huggingface.co/chongzhou/EdgeSAM/resolve/main/weights/edge_sam_3x_encoder.onnx"
+          fi
+          echo "$ENC_SHA  $ENC" | sha256sum -c -
+
+          DEC="app/src/main/assets/models/edge_sam_3x_decoder.onnx"
+          DEC_SHA="83a2174d54571596913dcb7455d021e713623c3dca30a31c8c41ab98c9fb0863"
+          if [ ! -f "$DEC" ]; then
+            curl -fsSL --retry 3 -o "$DEC" \
+              "https://huggingface.co/chongzhou/EdgeSAM/resolve/main/weights/edge_sam_3x_decoder.onnx"
+          fi
+          echo "$DEC_SHA  $DEC" | sha256sum -c -
 
       - name: Run Unit Tests
         run: ./gradlew testDebugUnitTest --stacktrace --no-daemon

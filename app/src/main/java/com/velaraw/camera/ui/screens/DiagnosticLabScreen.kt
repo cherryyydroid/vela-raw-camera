@@ -1,6 +1,7 @@
 package com.velaraw.camera.ui.screens
 
 import android.graphics.Bitmap
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -33,10 +34,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextAlign
@@ -58,11 +61,10 @@ import com.velaraw.camera.ui.theme.VelaIcons
 
 /**
  * Developer-only Portrait Diagnostic Lab styled strictly with Exhale Liquid Glass (zero Material):
- * - 9 computational layer views (Original, Resolution Audit, Raw Depth, Refined Depth, Subject Conf,
- *   Alpha Matte, Focal Plane, CoC Heatmap, Final Bokeh).
+ * - 9 computational layer views + EdgeSAM tap-point & negative background prompt overlay.
  * - A/B toggle against the legacy single-pass golden-angle disc renderer.
  * - 100% / 200% / 300% actual nearest-neighbor 1:1 crop inspector for GCam detail benchmarking.
- * - Stage-by-stage Snapdragon 695 latency, thermal status, and ORT backend report.
+ * - HDR+ burst counts, PSF/chroma/micro/EdgeSAM/LUMO timings, 48-zone WB grid, and verified dual output paths.
  */
 @Composable
 fun DiagnosticLabScreen(
@@ -129,7 +131,7 @@ fun DiagnosticLabScreen(
                         style = typo.displayTitle.copy(color = colors.primaryText)
                     )
                     BasicText(
-                        text = "Developer inspection · 9 layers · A/B · 1:1 crops",
+                        text = "HDR+ · EdgeSAM · 48-Zone LUMO · 1:1 crops",
                         style = typo.itemSubtitle.copy(color = colors.secondaryText)
                     )
                 }
@@ -151,7 +153,7 @@ fun DiagnosticLabScreen(
                             style = typo.itemTitle.copy(color = colors.primaryText)
                         )
                         BasicText(
-                            text = "Shoot one photo in 3x PORTRAIT mode to inspect all 9 depth/matte/CoC layers, legacy A/B bokeh, exact timings, and 100%–300% zoom crops.",
+                            text = "Shoot one photo in 3x PORTRAIT mode to inspect all 9 depth/EdgeSAM layers, 48-zone WB telemetry, legacy A/B bokeh, exact timings, and 100%–300% zoom crops.",
                             style = typo.itemSubtitle.copy(
                                 color = colors.secondaryText,
                                 textAlign = TextAlign.Center
@@ -174,18 +176,18 @@ fun DiagnosticLabScreen(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                LayerView.entries.forEach { view ->
-                    val active = view == selectedView && !compareLegacyAb
+                LayerView.entries.forEach { layer ->
+                    val active = layer == selectedView && !compareLegacyAb
                     LiquidGlassCapsule(
                         darkChrome = colors.isDark,
                         active = active,
                         modifier = Modifier.springPressClickable(pressedScale = 0.94f) {
                             compareLegacyAb = false
-                            selectedView = view
+                            selectedView = layer
                         }
                     ) {
                         BasicText(
-                            text = view.shortLabel,
+                            text = layer.shortLabel,
                             style = typo.microTelemetry.copy(
                                 color = if (active) Color.White else colors.primaryText
                             ),
@@ -268,6 +270,8 @@ fun DiagnosticLabScreen(
                         }
                         val imgBmp = remember(cropped) { cropped.asImageBitmap() }
                         val aspect = (cropped.width.toFloat() / cropped.height.coerceAtLeast(1)).coerceIn(0.6f, 1.8f)
+                        val showPromptOverlay = zoomCropFactor == 1 && !compareLegacyAb &&
+                            (selectedView == LayerView.ORIGINAL || selectedView == LayerView.ALPHA_MATTE)
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -283,6 +287,24 @@ fun DiagnosticLabScreen(
                                 filterQuality = if (zoomCropFactor > 1) FilterQuality.None else FilterQuality.Medium,
                                 modifier = Modifier.fillMaxSize()
                             )
+                            if (showPromptOverlay) {
+                                Canvas(modifier = Modifier.fillMaxSize()) {
+                                    // Green crosshair = EdgeSAM positive prompt (label = 1)
+                                    snap.positivePromptNorm?.let { (px, py) ->
+                                        val cx = px * size.width
+                                        val cy = py * size.height
+                                        drawCircle(color = Color(0xFF34C759), radius = 14f, center = Offset(cx, cy), style = Stroke(width = 3f))
+                                        drawLine(Color(0xFF34C759), Offset(cx - 22f, cy), Offset(cx + 22f, cy), strokeWidth = 3f)
+                                        drawLine(Color(0xFF34C759), Offset(cx, cy - 22f), Offset(cx, cy + 22f), strokeWidth = 3f)
+                                    }
+                                    // Red rings = Depth Anything V2 negative background prompts (label = 0)
+                                    snap.negativePromptsNorm.forEach { (nx, ny) ->
+                                        val bx = nx * size.width
+                                        val by = ny * size.height
+                                        drawCircle(color = Color(0xFFFF453A), radius = 9f, center = Offset(bx, by), style = Stroke(width = 2.5f))
+                                    }
+                                }
+                            }
                         }
                     } else {
                         Box(
@@ -295,11 +317,14 @@ fun DiagnosticLabScreen(
                             )
                         }
                     }
+                    val overlayHint = if (!compareLegacyAb && (selectedView == LayerView.ORIGINAL || selectedView == LayerView.ALPHA_MATTE) && snap.positivePromptNorm != null) {
+                        " · Green=EdgeSAM tap (+1), Red=Depth bg (-0)"
+                    } else ""
                     BasicText(
                         text = if (compareLegacyAb) {
                             "A/B Legacy View: Previous single-pass 20-tap golden-angle disc kernel (shows streaks/halos)."
                         } else {
-                            "${selectedView.shortLabel}: ${selectedView.description}"
+                            "${selectedView.shortLabel}: ${selectedView.description}$overlayHint"
                         },
                         style = typo.microTelemetry.copy(color = Color.White.copy(alpha = 0.8f)),
                         modifier = Modifier.padding(horizontal = 4.dp)
@@ -307,20 +332,20 @@ fun DiagnosticLabScreen(
                 }
             }
 
-            // Honest Resolution & Geometry Card
+            // Honest Resolution, EdgeSAM, 48-Zone WB & Output Audit Card
             LiquidGlassSurface(
                 shape = RoundedCornerShape(22.dp),
                 darkChrome = colors.isDark,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    BasicText("RESOLUTION & ORIENTATION AUDIT", style = typo.sectionHeader.copy(color = colors.sectionHeaderText))
+                    BasicText("RESOLUTION, EDGESAM & LUMO AUDIT", style = typo.sectionHeader.copy(color = colors.sectionHeaderText))
                     LabRow("Classification", snap.resolutionClass.badge)
                     LabRow("Source Stream", snap.sourceResolutionLabel)
                     LabRow("Output Canvas", snap.outputResolutionLabel)
                     LabRow(
-                        "Frames Merged / Rejected",
-                        "${snap.timings.framesMerged.coerceAtLeast(snap.framesMerged)} merged / ${snap.timings.framesRejected} rejected"
+                        "HDR+ Burst Frames",
+                        "${snap.timings.framesMerged.coerceAtLeast(snap.framesMerged)} normal + ${snap.timings.hdrShortFramesMerged} short merged / ${snap.timings.framesRejected} rejected"
                     )
                     if (snap.fallbackReason != null) {
                         LabRow("SR Fallback", snap.fallbackReason)
@@ -329,6 +354,13 @@ fun DiagnosticLabScreen(
                     LabRow("Aperture", "Used ${ApertureStops.format(snap.appliedAperture)} · Rec ${ApertureStops.format(snap.recommendedAperture)}")
                     LabRow("Gravity Lock", snap.orientationSummary)
                     LabRow("Depth Engine", snap.depthEngineTelemetry)
+                    LabRow("EdgeSAM Engine", snap.edgeSamTelemetry)
+                    snap.positivePromptNorm?.let { (px, py) ->
+                        LabRow("Tap Prompt (+1)", String.format(java.util.Locale.US, "(%.3f, %.3f) · %d bg (-0)", px, py, snap.negativePromptsNorm.size))
+                    }
+                    LabRow("48-Zone WB Grid", snap.wbGridTelemetry)
+                    snap.rawOutputInfo?.let { LabRow("RAW Portrait", it) }
+                    snap.lumoOutputInfo?.let { LabRow("LUMO Portrait", it) }
                 }
             }
 
@@ -344,12 +376,17 @@ fun DiagnosticLabScreen(
                     LabRow("Camera2 Capture", "${t.captureMs} ms")
                     LabRow("RAW DNG Save", "${t.rawSaveMs} ms")
                     LabRow("Fast Preview Ready", "${t.previewReadyMs} ms")
-                    LabRow("SR Align & Merge", "${t.srMergeMs} ms")
+                    LabRow("HDR+ Bayer SR Merge", "${t.srMergeMs} ms")
+                    LabRow("PSF Deconvolution", "${t.psfDeconvMs} ms")
+                    LabRow("YCbCr Chroma Denoise", "${t.chromaDenoiseMs} ms")
+                    LabRow("Dual-Scale Micro-Contrast", "${t.microContrastMs} ms")
                     LabRow("Depth Inference (${t.depthBackendLabel})", "${t.depthInferenceMs} ms")
-                    LabRow("ML Kit Segmentation", "${t.segmentationMs} ms")
+                    LabRow("EdgeSAM 3x Inference", "${t.edgeSamMs} ms")
+                    LabRow("ML Kit Fallback Seg", "${t.segmentationMs} ms")
                     LabRow("RGB Guided Filter", "${t.guidedFilterMs} ms")
                     LabRow("CoC Computation", "${t.cocMs} ms")
                     LabRow("Bokeh Pyramid Render", "${t.bokehRenderMs} ms")
+                    LabRow("LUMO Dual-Curve Grade", "${t.lumoGradeMs} ms")
                     LabRow("Encode & Verified Save", "${t.encodeAndSaveMs} ms")
                     LabRow("Total Final Wall Time", String.format(java.util.Locale.US, "%.2f s", t.totalFinalMs / 1000f))
                     LabRow("Thermal State", t.thermalStatusLabel)
