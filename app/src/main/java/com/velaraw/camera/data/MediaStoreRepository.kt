@@ -500,7 +500,7 @@ class MediaStoreRepository(private val context: Context) {
     private fun extractPairKey(name: String): String = extractPairKeyStatic(name)
 
     companion object {
-        const val PORTRAIT_JPEG_QUALITY = 95
+        const val PORTRAIT_JPEG_QUALITY = 100
         const val RAW_PORTRAIT_PREFIX = "VELA_RAW_PORTRAIT_"
         const val LUMO_PORTRAIT_PREFIX = "VELA_LUMO_PORTRAIT_"
 

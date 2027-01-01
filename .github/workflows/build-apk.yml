@@ -82,51 +82,62 @@ jobs:
           test -s app/src/main/assets/luts/lumo_background_hasselblad.cube
 
       - name: Run Unit Tests
-        run: ./gradlew testDebugUnitTest --stacktrace --no-daemon
+        run: ./gradlew testStandardDebugUnitTest --stacktrace --no-daemon
 
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug --stacktrace --no-daemon
+      - name: Build Multi-Flavor Release APKs (debug-signed fallback)
+        run: ./gradlew assembleStandardRelease assembleAwemeRelease assembleSnapcamRelease --stacktrace --no-daemon
 
-      - name: Build Release APK (debug-signed fallback)
-        run: ./gradlew assembleRelease --stacktrace --no-daemon
-
-      - name: Verify DA-V2 Small INT8, Depth Pro 2-S INT8, and both .cube LUTs inside Release APK
+      - name: Verify DA-V2 Small INT8, Depth Pro 2-S INT8, and both .cube LUTs inside all 3 Release APKs
         run: |
           python3 - <<'PY'
           import zipfile
-          apk = "app/build/outputs/apk/release/app-release.apk"
+          apks = [
+              "app/build/outputs/apk/standard/release/app-standard-release.apk",
+              "app/build/outputs/apk/aweme/release/app-aweme-release.apk",
+              "app/build/outputs/apk/snapcam/release/app-snapcam-release.apk",
+          ]
           required = [
               ("assets/models/depth_anything_v2_small_int8.onnx", 20_000_000),
               ("assets/models/depthpro2_s_int8.onnx", 50_000_000),
               ("assets/luts/lumo_subject_hncs.cube", 500_000),
               ("assets/luts/lumo_background_hasselblad.cube", 500_000),
           ]
-          with zipfile.ZipFile(apk, "r") as z:
-              names = set(z.namelist())
-              assert not any("sam2.1" in n for n in names), "Legacy sam2.1 asset still in APK!"
-              assert not any("edge_sam" in n for n in names), "Legacy edge_sam asset still in APK!"
-              assert not any("depth_pro/" in n for n in names), "Legacy Depth Pro v1 asset still in APK!"
-              assert not any("da3" in n for n in names), "Unwanted DA3 asset still in APK!"
-              assert not any("depth_anything_v2_small_q8.onnx" in n for n in names), "Old DA-V2 q8 asset still in APK!"
-              for entry, min_sz in required:
-                  info = z.getinfo(entry)
-                  assert info.compress_type == zipfile.ZIP_STORED, f"{entry} not ZIP_STORED"
-                  assert info.file_size >= min_sz, f"{entry} too small: {info.file_size}"
-                  print(f"OK {entry}: {info.file_size:,} bytes (ZIP_STORED)")
+          for apk in apks:
+              print(f"=== Verifying {apk} ===")
+              with zipfile.ZipFile(apk, "r") as z:
+                  names = set(z.namelist())
+                  assert not any("sam2.1" in n for n in names), f"Legacy sam2.1 asset in {apk}!"
+                  assert not any("edge_sam" in n for n in names), f"Legacy edge_sam asset in {apk}!"
+                  assert not any("depth_pro/" in n for n in names), f"Legacy Depth Pro v1 asset in {apk}!"
+                  assert not any("da3" in n for n in names), f"Unwanted DA3 asset in {apk}!"
+                  assert not any("depth_anything_v2_small_q8.onnx" in n for n in names), f"Old DA-V2 q8 asset in {apk}!"
+                  for entry, min_sz in required:
+                      info = z.getinfo(entry)
+                      assert info.compress_type == zipfile.ZIP_STORED, f"{apk}: {entry} not ZIP_STORED"
+                      assert info.file_size >= min_sz, f"{apk}: {entry} too small: {info.file_size}"
+                      print(f"OK {entry}: {info.file_size:,} bytes (ZIP_STORED)")
           PY
 
-      - name: Upload Debug APK Artifact
+      - name: Upload standard Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: VelaRaw-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: VelaRaw-standard-release.apk
+          path: app/build/outputs/apk/standard/release/app-standard-release.apk
           retention-days: 30
           if-no-files-found: error
 
-      - name: Upload Release APK Artifact
+      - name: Upload aweme Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: VelaRaw-release-apk
-          path: app/build/outputs/apk/release/app-release.apk
+          name: VelaRaw-aweme-release.apk
+          path: app/build/outputs/apk/aweme/release/app-aweme-release.apk
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload snapcam Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: VelaRaw-snapcam-release.apk
+          path: app/build/outputs/apk/snapcam/release/app-snapcam-release.apk
           retention-days: 30
           if-no-files-found: error

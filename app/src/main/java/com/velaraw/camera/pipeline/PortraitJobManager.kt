@@ -14,6 +14,7 @@ import androidx.work.WorkManager
 import com.velaraw.camera.camera.BayerSuperResEngine
 import com.velaraw.camera.camera.CameraOrientation
 import com.velaraw.camera.camera.RawCaptureProcessor
+import com.velaraw.camera.camera.UltraHighResCameraProbe
 import com.velaraw.camera.color.CubeLutEngine
 import com.velaraw.camera.color.LumoColorEngine
 import com.velaraw.camera.data.CaptureJobState
@@ -128,7 +129,10 @@ class PortraitJobManager(
         val attemptCount: Int = 0,
         val timings: RenderStageTimings? = null,
         val editSessionId: String? = null,
-        val portraitSessionLimit: Int = 60
+        val portraitSessionLimit: Int = 60,
+        val isNative64MpPortrait: Boolean = false,
+        val ultraResPathLabel: String = "16MP Fallback",
+        val activePackageId: String = ""
     ) {
         fun toCapturedPhoto(fallbackUri: Uri? = null): CapturedPhoto? {
             val targetUri = lumoUri ?: rawPortraitUri ?: previewUri ?: dngUri ?: fallbackUri ?: return null
@@ -363,7 +367,10 @@ class PortraitJobManager(
         captureWallMs: Long,
         shutterElapsedMs: Long,
         jpegSourceSizeLabel: String,
-        portraitSessionLimit: Int = 60
+        portraitSessionLimit: Int = 60,
+        isNative64MpPortrait: Boolean = false,
+        ultraResPathLabel: String = "16MP Fallback",
+        activePackageId: String = ""
     ): PortraitJobRecord = withContext(Dispatchers.IO) {
         val (jobId, spoolDir) = allocateSpoolDir()
         File(spoolDir, "frame_0.jpg").writeBytes(jpegBytes)
@@ -401,7 +408,10 @@ class PortraitJobManager(
             companionFormat = companionFormat,
             captureWallMs = captureWallMs,
             sourceResolutionLabel = jpegSourceSizeLabel,
-            portraitSessionLimit = portraitSessionLimit
+            portraitSessionLimit = portraitSessionLimit,
+            isNative64MpPortrait = isNative64MpPortrait,
+            ultraResPathLabel = ultraResPathLabel,
+            activePackageId = activePackageId.ifBlank { context.packageName }
         )
         synchronized(jobsLock) {
             val next = (listOf(record) + _jobs.value).take(24)
@@ -577,7 +587,10 @@ class PortraitJobManager(
         val spoolDir = File(spoolRootDir, jobId)
         val diagErrors = ArrayList<String>()
         val thermalLabel = getCurrentThermalLabel()
-        val captureModeLabel = rec.sourceResolutionLabel?.takeIf { it.isNotBlank() } ?: "Spectra ISP 16MP"
+        val pkgId = rec.activePackageId.ifBlank { context.packageName }
+        val pathTag = rec.ultraResPathLabel.ifBlank { "16MP Fallback" }
+        val baseSrcLabel = rec.sourceResolutionLabel?.takeIf { it.isNotBlank() } ?: "Spectra ISP 16MP"
+        val captureModeLabel = "$pathTag · pkg=$pkgId"
         val lensLabel = "${rec.focalPreset.label} (${rec.focalPreset.equivMm}mm)"
 
         try {
@@ -593,7 +606,7 @@ class PortraitJobManager(
                     timestampMs = System.currentTimeMillis(),
                     captureModeLabel = captureModeLabel,
                     lensLabel = lensLabel,
-                    sourceResolutionLabel = captureModeLabel,
+                    sourceResolutionLabel = "$baseSrcLabel · $captureModeLabel",
                     subjectLutName = rec.subjectLutName,
                     backgroundLutName = rec.backgroundLutName,
                     appliedAperture = rec.aperture,
@@ -601,15 +614,16 @@ class PortraitJobManager(
                 )
             )
 
-            // 1. Single fast decode + crop safety + exact tier scaling (1x=16MP, 2x=12MP, 3x=8MP)
+            // 1. Zero-OOM BitmapRegionDecoder crop (64MP 1x->16MP supersampled, 2x->16MP native, 3x->7.1MP native; 16MP uncropped software ROI)
             val jpegFile = File(spoolDir, "frame_0.jpg")
             if (!jpegFile.exists()) throw IllegalStateException("Spectra ISP JPEG spool missing")
             val jpegBytes = withContext(Dispatchers.IO) { jpegFile.readBytes() }
-            val decodedUpright = RawCaptureProcessor.decodeJpegUpright(jpegBytes, rec.captureRotationDegrees)
-                ?: throw IllegalStateException("Failed to decode Spectra ISP JPEG")
-            val cropped = RawCaptureProcessor.centerCropForFocal(decodedUpright, rec.focalPreset, rec.alreadyAppliedZoom)
-            if (cropped !== decodedUpright && !decodedUpright.isRecycled) decodedUpright.recycle()
-            val crispPortrait = RawCaptureProcessor.scaleToPortraitTier(cropped, rec.focalPreset)
+            val crispPortrait = UltraHighResCameraProbe.decodeAndCropZeroOom(
+                jpegBytes = jpegBytes,
+                preset = rec.focalPreset,
+                expectedRotationDegrees = rec.captureRotationDegrees,
+                is64MpSource = rec.isNative64MpPortrait
+            ) ?: throw IllegalStateException("Failed to decode Spectra ISP JPEG")
             val fw = crispPortrait.width
             val fh = crispPortrait.height
 
@@ -844,8 +858,8 @@ class PortraitJobManager(
                 val orientSummary = "${CameraOrientation.surfaceRotationLabel(rec.surfaceRotation)} · " +
                     "camRot=${rec.captureRotationDegrees}° (${rec.orientationSourceLabel}" +
                     if (rec.orientationFlatFallback) ", flat-hold)" else ")"
-                val tierMp = (fw.toLong() * fh.toLong()) / 1_000_000L
-                val diagSourceLabel = "$captureModeLabel · $lensLabel → ${fw}×${fh} (${tierMp}MP)"
+                val tierMp = String.format(java.util.Locale.US, "%.1f", (fw.toLong() * fh.toLong()) / 1_000_000.0)
+                val diagSourceLabel = "$baseSrcLabel · $pathTag · pkg=$pkgId · $lensLabel → ${fw}×${fh} (${tierMp}MP)"
                 val fallbackNote = diagErrors.takeIf { it.isNotEmpty() }?.joinToString("; ")
 
                 PortraitDiagnosticLab.persistCheckpoint(

@@ -45,6 +45,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -100,7 +101,9 @@ class VelaCameraEngine(private val context: Context) {
         val dngSaved: Boolean = false,
         val dngUri: Uri? = null,
         val dngSaveError: String? = null,
-        val rawSaveMs: Long = 0L
+        val rawSaveMs: Long = 0L,
+        val ultraResPathLabel: String = "16MP Fallback",
+        val activePackageId: String = ""
     )
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -112,6 +115,8 @@ class VelaCameraEngine(private val context: Context) {
     private val sessionExecutor = Executors.newSingleThreadExecutor()
 
     private var profile: CameraProfile? = CameraCapabilities.discoverPrimaryBackCamera(context)
+    private var ultraProbe: UltraHighResCameraProbe.ProbeResult? =
+        profile?.let { UltraHighResCameraProbe.probe(context, it.cameraId) }
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var previewSurfaceTexture: SurfaceTexture? = null
@@ -219,6 +224,7 @@ class VelaCameraEngine(private val context: Context) {
         }
         if (profile == null) {
             profile = CameraCapabilities.discoverPrimaryBackCamera(context)
+            ultraProbe = profile?.let { UltraHighResCameraProbe.probe(context, it.cameraId) }
             profile?.let { _diagnostics.value = it.diagnostics }
         }
     }
@@ -402,8 +408,8 @@ class VelaCameraEngine(private val context: Context) {
         spoolDir: File? = null,
         dngWriter: (suspend (Image, CameraCharacteristics, TotalCaptureResult, Int) -> MediaStoreRepository.SaveResult)? = null
     ): StillCaptureOutput? {
-        val device = cameraDevice ?: return null
-        val session = captureSession ?: return null
+        var device = cameraDevice ?: return null
+        var session = captureSession ?: return null
         val p = profile ?: return null
         val handler = cameraHandler ?: return null
 
@@ -416,18 +422,51 @@ class VelaCameraEngine(private val context: Context) {
         val sceneSnapshot = latestSceneStats.copy(hasFaceLock = faceRectSnapshot != null)
         val previewZoomAtCapture = currentFocalPreset.multiplier.coerceIn(1.0f, p.diagnostics.maxZoomRatio)
 
-        val useRaw = (wantRaw || sessionUsingRawPrimary) && rawReader != null && p.diagnostics.supportsRaw
-        val useJpeg = (!useRaw || (wantNeutral && jpegReader != null && !sessionUsingRawPrimary)) && jpegReader != null
-        val safeBurst = burstCount.coerceIn(1, 12)
-        val safeShort = if (useRaw && safeBurst > 1) {
-            hdrShortFrameCount.coerceIn(0, (safeBurst - 1).coerceAtMost(2))
-        } else 0
-        val normalCount = (safeBurst - safeShort).coerceAtLeast(1)
-
+        val activeProbe = ultraProbe ?: UltraHighResCameraProbe.probe(context, p.cameraId).also { ultraProbe = it }
         val isPortraitSession = sessionUsesPortraitStream && currentCaptureMode == CaptureMode.PORTRAIT_3X
-        val portraitNative64 = isPortraitSession && CameraCapabilities.isNative64MpClass(activeRawSize ?: activeJpegSize)
+        var useRaw = (wantRaw || sessionUsingRawPrimary) && rawReader != null && p.diagnostics.supportsRaw
+        var fallbackNote64: String? = null
 
         try {
+            // Automatic 64MP daylight switch (Paths A/B/C) when available and ISO <= 250.
+            // Falls back silently to 16MP on ISO > 250 or any HAL error without dropping the shot.
+            val tryDaylight64 = isPortraitSession &&
+                !useRaw &&
+                currentManual.manualIso == null &&
+                currentManual.manualShutterNs == null &&
+                UltraHighResCameraProbe.shouldUse64MpDaylight(activeProbe.has64Mp, lastMeteredIso)
+
+            if (tryDaylight64) {
+                val attempt = capture64MpDaylightSingleShot(
+                    p = p,
+                    probe = activeProbe,
+                    lockedOrient = lockedOrient,
+                    faceRectSnapshot = faceRectSnapshot,
+                    sceneSnapshot = sceneSnapshot,
+                    captureStartNs = captureStartNs,
+                    previewZoomAtCapture = previewZoomAtCapture,
+                    handler = handler
+                )
+                if (attempt.output != null) {
+                    return attempt.output
+                }
+                fallbackNote64 = attempt.failNote
+                // Re-acquire restored primary session/device after one-shot 64MP teardown.
+                val restored = awaitRestoredSession(timeoutMs = 2800L)
+                if (!restored) return null
+                device = cameraDevice ?: return null
+                session = captureSession ?: return null
+                useRaw = (wantRaw || sessionUsingRawPrimary) && rawReader != null && p.diagnostics.supportsRaw
+            }
+
+            val useJpeg = (!useRaw || (wantNeutral && jpegReader != null && !sessionUsingRawPrimary)) && jpegReader != null
+            val safeBurst = burstCount.coerceIn(1, 12)
+            val safeShort = if (useRaw && safeBurst > 1) {
+                hdrShortFrameCount.coerceIn(0, (safeBurst - 1).coerceAtMost(2))
+            } else 0
+            val normalCount = (safeBurst - safeShort).coerceAtLeast(1)
+            val portraitNative64 = isPortraitSession && CameraCapabilities.isNative64MpClass(activeRawSize ?: activeJpegSize)
+
             val userEvStops = currentManual.evBiasSteps * p.diagnostics.evStepFloat
             val autoHighlightAllowed = (isPortraitSession || faceRectSnapshot != null) &&
                 currentManual.manualIso == null &&
@@ -496,6 +535,7 @@ class VelaCameraEngine(private val context: Context) {
             if (!useJpeg) jpegDone.complete(Unit)
 
             var computedAeShortRatio = actualShortExposureRatio
+            val omitStillCrop = useRaw || isPortraitSession || !sessionUsesMaxRes
             val requests = (0 until safeBurst).map { reqIdx ->
                 val isShortFrame = reqIdx >= normalCount
                 device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
@@ -516,9 +556,9 @@ class VelaCameraEngine(private val context: Context) {
                         )
                     }
 
-                    // In RAW MFSR mode, capture full uncropped readout so registration gets max texture.
-                    // In Spectra ISP Portrait mode, apply SCALER_CROP_REGION for 1x/2x/3x hardware ISP crop!
-                    if (useRaw) {
+                    // Always capture full uncropped sensor readout on 16MP / RAW / Portrait stills;
+                    // apply 1x/2x/3x cleanly in software via BitmapRegionDecoder (no ISP digital-zoom oversharpening).
+                    if (omitStillCrop) {
                         try {
                             set(CaptureRequest.CONTROL_ZOOM_RATIO, 1.0f)
                         } catch (_: Throwable) {
@@ -779,7 +819,7 @@ class VelaCameraEngine(private val context: Context) {
 
             val captureWallMs = ((System.nanoTime() - captureStartNs) / 1_000_000L).coerceAtLeast(1L)
             val whiteLevel = p.characteristics.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023
-            val appliedZoomRatio = if (useRaw || sessionUsesMaxRes) {
+            val appliedZoomRatio = if (omitStillCrop) {
                 1.0f
             } else {
                 currentFocalPreset.multiplier.coerceAtMost(p.diagnostics.maxZoomRatio)
@@ -798,6 +838,13 @@ class VelaCameraEngine(private val context: Context) {
                     shortExposureRatio = computedAeShortRatio
                 )
             } else null
+
+            val pathLabel = when {
+                fallbackNote64 != null -> "16MP Fallback ($fallbackNote64)"
+                activeProbe.has64Mp && lastMeteredIso > UltraHighResCameraProbe.DAYLIGHT_MAX_ISO ->
+                    "16MP Fallback (ISO $lastMeteredIso > ${UltraHighResCameraProbe.DAYLIGHT_MAX_ISO})"
+                else -> "16MP Fallback"
+            }
 
             return StillCaptureOutput(
                 rawFrames = collectedRaw,
@@ -830,7 +877,9 @@ class VelaCameraEngine(private val context: Context) {
                 dngSaved = dngSaved,
                 dngUri = dngUri,
                 dngSaveError = dngSaveError,
-                rawSaveMs = rawSaveMs
+                rawSaveMs = rawSaveMs,
+                ultraResPathLabel = pathLabel,
+                activePackageId = context.packageName
             )
         } catch (t: Throwable) {
             _errorMessage.value = "Capture failed: ${t.message}"
@@ -1342,5 +1391,218 @@ class VelaCameraEngine(private val context: Context) {
         rawReader = null
         runCatching { jpegReader?.close() }
         jpegReader = null
+    }
+
+    private data class Attempt64Result(
+        val output: StillCaptureOutput?,
+        val failNote: String?
+    )
+
+    private suspend fun awaitRestoredSession(timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (cameraDevice != null && captureSession != null && (jpegReader != null || rawReader != null)) {
+                return true
+            }
+            delay(40L)
+        }
+        return false
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun capture64MpDaylightSingleShot(
+        p: CameraProfile,
+        probe: UltraHighResCameraProbe.ProbeResult,
+        lockedOrient: GravityOrientationTracker.LockedCaptureOrientation,
+        faceRectSnapshot: MeteringRectangle?,
+        sceneSnapshot: SceneLuminanceStats,
+        captureStartNs: Long,
+        previewZoomAtCapture: Float,
+        handler: Handler
+    ): Attempt64Result {
+        val size = probe.jpegSize ?: return Attempt64Result(null, "no size")
+        val isOtherCamera = probe.cameraId != p.cameraId
+        var tempDevice: CameraDevice? = null
+        var tempSession: CameraCaptureSession? = null
+        var maxResReader: ImageReader? = null
+        var failNote: String? = null
+
+        return try {
+            captureSessionId.incrementAndGet()
+            runCatching { captureSession?.close() }
+            captureSession = null
+
+            val targetDevice: CameraDevice
+            val targetChars: CameraCharacteristics
+            if (isOtherCamera) {
+                runCatching { cameraDevice?.close() }
+                cameraDevice = null
+                releaseReaders()
+
+                val devDeferred = CompletableDeferred<CameraDevice?>()
+                cameraManager.openCamera(
+                    probe.cameraId,
+                    object : CameraDevice.StateCallback() {
+                        override fun onOpened(device: CameraDevice) {
+                            devDeferred.complete(device)
+                        }
+                        override fun onDisconnected(device: CameraDevice) {
+                            runCatching { device.close() }
+                            devDeferred.complete(null)
+                        }
+                        override fun onError(device: CameraDevice, error: Int) {
+                            runCatching { device.close() }
+                            devDeferred.complete(null)
+                        }
+                    },
+                    handler
+                )
+                tempDevice = withTimeoutOrNull(3000L) { devDeferred.await() }
+                targetDevice = tempDevice ?: return Attempt64Result(null, "open id=${probe.cameraId} failed")
+                targetChars = cameraManager.getCameraCharacteristics(probe.cameraId)
+            } else {
+                targetDevice = cameraDevice ?: return Attempt64Result(null, "no device")
+                targetChars = p.characteristics
+            }
+
+            val jpegDeferred = CompletableDeferred<ByteArray?>()
+            val reader = ImageReader.newInstance(size.width, size.height, ImageFormat.JPEG, 2)
+            maxResReader = reader
+            reader.setOnImageAvailableListener({ r ->
+                val img = runCatching { r.acquireNextImage() }.getOrNull() ?: return@setOnImageAvailableListener
+                try {
+                    val buf = img.planes.getOrNull(0)?.buffer
+                    if (buf != null) {
+                        val bytes = ByteArray(buf.remaining())
+                        buf.get(bytes)
+                        jpegDeferred.complete(bytes)
+                    } else {
+                        jpegDeferred.complete(null)
+                    }
+                } catch (_: Throwable) {
+                    jpegDeferred.complete(null)
+                } finally {
+                    runCatching { img.close() }
+                }
+            }, handler)
+
+            val sessionDeferred = CompletableDeferred<CameraCaptureSession?>()
+            val sessionConfig = SessionConfiguration(
+                SessionConfiguration.SESSION_REGULAR,
+                listOf(OutputConfiguration(reader.surface)),
+                sessionExecutor,
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(session: CameraCaptureSession) {
+                        sessionDeferred.complete(session)
+                    }
+                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                        sessionDeferred.complete(null)
+                    }
+                }
+            )
+            // Path A requires targeting ONLY the max-resolution ImageReader surface (no preview surface).
+            targetDevice.createCaptureSession(sessionConfig)
+            tempSession = withTimeoutOrNull(2800L) { sessionDeferred.await() }
+            if (tempSession == null) {
+                return Attempt64Result(null, "${probe.path.name} cfg failed")
+            }
+
+            val resultDeferred = CompletableDeferred<TotalCaptureResult?>()
+            val req = targetDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(reader.surface)
+                runCatching { ExposureEngine.applySpectraHardwareIsp(this, p) }
+                if (probe.usesMaxResMap && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    set(
+                        CaptureRequest.SENSOR_PIXEL_MODE,
+                        CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION
+                    )
+                }
+                // Deliberately omit binned SCALER_CROP_REGION / CONTROL_ZOOM_RATIO on 64MP readout.
+                set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+                set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
+                if (!isOtherCamera && faceRectSnapshot != null && currentManual.meteringMode == MeteringMode.MATRIX) {
+                    set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(faceRectSnapshot))
+                } else if (!isOtherCamera && currentManual.meteringMode == MeteringMode.MATRIX) {
+                    set(
+                        CaptureRequest.CONTROL_AE_REGIONS,
+                        ExposureEngine.buildPortraitSubjectMeteringRect(p.activeArrayDefault, p.sensorOrientation)
+                    )
+                }
+                set(CaptureRequest.JPEG_QUALITY, 100.toByte())
+                set(CaptureRequest.JPEG_ORIENTATION, lockedOrient.captureRotationDegrees)
+            }.build()
+
+            tempSession.capture(
+                req,
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult
+                    ) {
+                        resultDeferred.complete(result)
+                    }
+                    override fun onCaptureFailed(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        failure: CaptureFailure
+                    ) {
+                        resultDeferred.complete(null)
+                        jpegDeferred.complete(null)
+                    }
+                },
+                handler
+            )
+
+            val bytes = withTimeoutOrNull(4500L) { jpegDeferred.await() }
+            if (bytes == null || bytes.isEmpty()) {
+                return Attempt64Result(null, "${probe.path.name} timeout")
+            }
+            val resultMeta = withTimeoutOrNull(350L) { resultDeferred.await() }
+            val captureWallMs = ((System.nanoTime() - captureStartNs) / 1_000_000L).coerceAtLeast(1L)
+            val whiteLevel = targetChars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023
+
+            val output = StillCaptureOutput(
+                rawFrames = emptyList(),
+                rawSize = null,
+                jpegFrames = listOf(bytes),
+                captureResult = resultMeta,
+                characteristics = targetChars,
+                sensorOrientation = targetChars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: p.sensorOrientation,
+                appliedIso = resultMeta?.get(CaptureResult.SENSOR_SENSITIVITY) ?: lastMeteredIso,
+                appliedExposureNs = resultMeta?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: lastMeteredExposureNs,
+                appliedZoomRatio = 1.0f,
+                focalPreset = currentFocalPreset,
+                usedMaxRes = probe.usesMaxResMap,
+                whiteLevel = whiteLevel,
+                jpegSize = size,
+                isPortraitNative64Mp = true,
+                deviceOrientationDegrees = lockedOrient.deviceOrientationDegrees,
+                captureRotationDegrees = lockedOrient.captureRotationDegrees,
+                orientationSourceLabel = lockedOrient.sensorSourceLabel,
+                orientationFlatFallback = lockedOrient.usedFallbackFlatHold,
+                sceneStats = sceneSnapshot,
+                captureWallMs = captureWallMs,
+                previewZoomRatio = previewZoomAtCapture,
+                surfaceRotation = lockedOrient.surfaceRotation,
+                lensFacing = p.lensFacing,
+                ultraResPathLabel = probe.label,
+                activePackageId = context.packageName
+            )
+            Attempt64Result(output, null)
+        } catch (t: Throwable) {
+            failNote = t.javaClass.simpleName
+            Attempt64Result(null, failNote)
+        } finally {
+            runCatching { tempSession?.close() }
+            runCatching { maxResReader?.close() }
+            if (isOtherCamera) {
+                runCatching { tempDevice?.close() }
+                previewSurfaceTexture?.let { st -> openCamera(st) }
+            } else if (cameraDevice != null && previewSurfaceTexture != null) {
+                createCaptureSession()
+            }
+        }
     }
 }

@@ -288,9 +288,9 @@ object PortraitSessionStore {
     ): File = withContext(Dispatchers.IO) {
         val dir = sessionDir(context, state.sessionId).apply { mkdirs() }
 
-        // 1. Save clean upright sharp ISP image at Q96
+        // 1. Save clean upright sharp ISP image at Q100
         writeAtomic(File(dir, BASE_JPG)) { out ->
-            sharpSource.compress(Bitmap.CompressFormat.JPEG, 96, out)
+            sharpSource.compress(Bitmap.CompressFormat.JPEG, 100, out)
         }
 
         // 2. Save lossless 16-bit RG continuous depth PNG (zero 8-bit banding)

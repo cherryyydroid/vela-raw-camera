@@ -545,7 +545,10 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                         captureWallMs = output.captureWallMs,
                         shutterElapsedMs = shutterElapsedMs,
                         jpegSourceSizeLabel = srcMp,
-                        portraitSessionLimit = s.portraitSessionLimit
+                        portraitSessionLimit = s.portraitSessionLimit,
+                        isNative64MpPortrait = output.isPortraitNative64Mp,
+                        ultraResPathLabel = output.ultraResPathLabel,
+                        activePackageId = output.activePackageId.ifBlank { app.packageName }
                     )
                     _lastCaptureToast.value = "Processing ${activePreset.label} portrait..."
                     return@launch

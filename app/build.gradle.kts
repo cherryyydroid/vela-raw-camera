@@ -20,6 +20,24 @@ android {
         }
     }
 
+    flavorDimensions += "pkg"
+    productFlavors {
+        create("standard") {
+            dimension = "pkg"
+            resValue("string", "app_name", "Vela Raw")
+        }
+        create("aweme") {
+            dimension = "pkg"
+            applicationId = "com.ss.android.ugc.aweme"
+            resValue("string", "app_name", "Vela Raw 64M")
+        }
+        create("snapcam") {
+            dimension = "pkg"
+            applicationId = "org.codeaurora.snapcam"
+            resValue("string", "app_name", "Vela Raw Snap")
+        }
+    }
+
     buildTypes {
         debug {
             isMinifyEnabled = false

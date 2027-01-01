@@ -297,10 +297,10 @@ object ExposureEngine {
         }
 
         val availableEdge = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: IntArray(0)
-        if (availableEdge.contains(CameraMetadata.EDGE_MODE_HIGH_QUALITY)) {
-            builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
-        } else if (availableEdge.contains(CameraMetadata.EDGE_MODE_FAST)) {
+        if (availableEdge.contains(CameraMetadata.EDGE_MODE_FAST)) {
             builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST)
+        } else if (availableEdge.contains(CameraMetadata.EDGE_MODE_HIGH_QUALITY)) {
+            builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
         }
 
         val availableAberration =
