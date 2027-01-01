@@ -831,8 +831,12 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
             if (resolvedId != null) {
                 openPortraitEditor(resolvedId)
             } else {
-                // Smooth fallback: run ~1s parallel AI import on the selected photo!
-                importGalleryPhotoToEditor(app, photo.rawPortraitUri ?: photo.unblurredUri ?: photo.previewUri)
+                // Smooth fallback: run ~1s parallel AI import preserving displayName for RAW/LUMO detection!
+                importGalleryPhotoToEditor(
+                    app,
+                    photo.rawPortraitUri ?: photo.unblurredUri ?: photo.previewUri,
+                    displayNameHint = photo.displayName
+                )
             }
         }
     }
@@ -844,7 +848,7 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun importGalleryPhotoToEditor(context: Context, uri: Uri) {
+    fun importGalleryPhotoToEditor(context: Context, uri: Uri, displayNameHint: String? = null) {
         if (_isImportingPortrait.value) return
         _isImportingPortrait.value = true
         _currentScreen.value = AppScreen.PORTRAIT_EDITOR
@@ -859,7 +863,8 @@ class VelaViewModel(application: Application) : AndroidViewModel(application) {
                     edgeRefinementStrength = s.edgeRefinementStrength,
                     depthQualityMode = s.depthQualityMode,
                     lutIntensity = s.lumoLutIntensity,
-                    maxSessionsCap = s.portraitSessionLimit
+                    maxSessionsCap = s.portraitSessionLimit,
+                    displayNameHint = displayNameHint
                 )
                 refreshPortraitSessions()
                 if (newSessionId != null) {

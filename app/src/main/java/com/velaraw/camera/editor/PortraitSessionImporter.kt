@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.exifinterface.media.ExifInterface
 import com.velaraw.camera.data.DepthQualityMode
 import com.velaraw.camera.portrait.PortraitDepthEngine
@@ -13,8 +14,12 @@ import kotlinx.coroutines.withContext
 import java.util.UUID
 
 /**
- * Imports any photo from the Android Gallery into a non-destructive Vela Portrait Editor session
- * by running the exact same ~1s parallel ML Kit + DA-V2 Small INT8 + Guided Filter pipeline.
+ * Imports ANY existing `VELA_RAW_PORTRAIT`, `VELA_LUMO_PORTRAIT`, or Gallery JPEG into a
+ * non-destructive Vela Portrait Editor session via the existing ~1s parallel ML Kit +
+ * DA-V2 Small INT8 + RGB Guided Filter pipeline.
+ *
+ * Defaults `lutIntensity = 0.0` when importing already-graded `VELA_LUMO_PORTRAIT` JPEGs
+ * so Dual `.cube` LUTs are never double-applied unless the user raises the slider.
  */
 object PortraitSessionImporter {
 
@@ -28,8 +33,18 @@ object PortraitSessionImporter {
         edgeRefinementStrength: Float,
         depthQualityMode: DepthQualityMode,
         lutIntensity: Float,
-        maxSessionsCap: Int
+        maxSessionsCap: Int,
+        displayNameHint: String? = null
     ): String? = withContext(Dispatchers.Default) {
+        val displayName = displayNameHint ?: queryDisplayName(context, uri)
+        val sourceMode = EditorTapAndDepthLogic.detectSourceMode(displayName)
+        val effectiveLut = EditorTapAndDepthLogic.defaultLutIntensityFor(sourceMode, lutIntensity)
+        val lensLabel = when (sourceMode) {
+            EditorTapAndDepthLogic.SourceMode.IMPORTED_RAW -> "Imported RAW"
+            EditorTapAndDepthLogic.SourceMode.IMPORTED_LUMO -> "Imported LUMO"
+            else -> "Gallery Import"
+        }
+
         val upright = decodeUprightBounded(context, uri, MAX_IMPORT_LONG_EDGE) ?: return@withContext null
         try {
             val depthRes = depthEngine.computeDepthMap(
@@ -48,17 +63,22 @@ object PortraitSessionImporter {
             val state = PortraitSessionStore.PortraitEditState(
                 sessionId = sessionId,
                 createdAtMs = System.currentTimeMillis(),
-                lensLabel = "Gallery Import",
+                sourceMode = sourceMode.serialized,
+                lensLabel = lensLabel,
                 width = upright.width,
                 height = upright.height,
                 focusX = depthRes.positivePromptNorm?.first ?: 0.5f,
                 focusY = depthRes.positivePromptNorm?.second ?: 0.45f,
                 selectedSubjectId = depthRes.selectedSubjectId,
                 focalDepth = depthRes.focalDepth,
-                fStop = defaultAperture,
-                lutIntensity = lutIntensity.coerceIn(0f, 1f),
+                sharpBand = EditorTapAndDepthLogic.defaultSharpBandFor(defaultAperture),
+                falloffGamma = EditorTapAndDepthLogic.DEFAULT_FALLOFF_GAMMA,
+                apertureFStop = EditorTapAndDepthLogic.clampApertureFStop(defaultAperture),
+                blurIntensity = EditorTapAndDepthLogic.DEFAULT_BLUR_INTENSITY,
+                lutIntensity = effectiveLut,
                 hasBrushEdits = false,
-                latestLumoUri = uri.toString(),
+                latestRawUri = if (sourceMode == EditorTapAndDepthLogic.SourceMode.IMPORTED_RAW) uri.toString() else null,
+                latestLumoUri = if (sourceMode == EditorTapAndDepthLogic.SourceMode.IMPORTED_LUMO) uri.toString() else null,
                 iso = 100,
                 exposureTimeNs = 16_666_667L,
                 focalEquivMm = 50
@@ -79,6 +99,12 @@ object PortraitSessionImporter {
             if (!upright.isRecycled) upright.recycle()
         }
     }
+
+    private fun queryDisplayName(context: Context, uri: Uri): String? = runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+    }.getOrNull() ?: uri.lastPathSegment
 
     private fun decodeUprightBounded(context: Context, uri: Uri, maxLongEdge: Int): Bitmap? = runCatching {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }

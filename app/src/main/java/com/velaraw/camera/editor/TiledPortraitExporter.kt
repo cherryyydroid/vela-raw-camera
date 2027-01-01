@@ -9,7 +9,7 @@ import android.net.Uri
 import com.velaraw.camera.color.CubeLutEngine
 import com.velaraw.camera.data.CompanionFormat
 import com.velaraw.camera.data.MediaStoreRepository
-import com.velaraw.camera.gpu.HybridPortraitGlEngine
+import com.velaraw.camera.gpu.PortraitEditorGlEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -22,10 +22,11 @@ import java.util.Locale
  * Memory-safe **Overlapping Tiled Full-Res GLES 3.0 Exporter** for `16MP / 12MP / 8MP` portraits.
  *
  * Uses `BitmapRegionDecoder` to decode ONLY each apron-padded tile (`tileInner = 1024`,
- * `apronPx = max(64, ceil(maxBlurRadiusPx) + 12)`), renders via the **EXACT same GLSL ES 3.00**
- * shader in [HybridPortraitGlEngine], reads back ONLY the inner seam-free region, encodes sRGB
- * JPEG `Q95` with updated `FNumber` EXIF via MediaStore (`IS_PENDING = 1 -> 0`), and persists
- * updated `state.json` + `brush_mask.png`.
+ * `apronPx = max(64, ceil(maxBlurRadiusPx) + 12)`), renders via the standalone
+ * [PortraitEditorGlEngine] GLSL ES 3.00 shader using exact tile UVs, reads back ONLY the inner
+ * seam-free region, and ALWAYS saves a NEW copy `DCIM/VelaRaw/VELA_EDIT_<timestamp>.jpg`
+ * (`sRGB JPEG Q95`, preserved EXIF with updated `FNumber`) via MediaStore (`IS_PENDING = 1 -> 0`).
+ * Never overwrites or deletes original `VELA_RAW_PORTRAIT` / `VELA_LUMO_PORTRAIT` files.
  */
 object TiledPortraitExporter {
 
@@ -66,27 +67,33 @@ object TiledPortraitExporter {
             return@withContext ExportResult(null, error = "Invalid base image bounds")
         }
 
-        val maxBlurPx = HybridPortraitGlEngine.computeFullMaxBlurRadiusPx(fullW, fullH, state.fStop)
+        val maxBlurPx = PortraitEditorGlEngine.computeFullMaxBlurRadiusPx(
+            fullW, fullH, state.apertureFStop, state.blurIntensity
+        )
         val tiles = TiledExportMath.computeTiles(fullW, fullH, TiledExportMath.DEFAULT_TILE_INNER, maxBlurPx)
-        val renderParams = HybridPortraitGlEngine.RenderParams(
+        val renderParams = PortraitEditorGlEngine.RenderParams(
             focusX = state.focusX,
             focusY = state.focusY,
             focalDepth = state.focalDepth,
             selectedSubjectId = state.selectedSubjectId,
-            fStop = state.fStop,
+            sharpBand = state.sharpBand,
+            falloffGamma = state.falloffGamma,
+            apertureFStop = state.apertureFStop,
+            blurIntensity = state.blurIntensity,
             lutIntensity = state.lutIntensity,
             showBrushOverlay = false,
+            showFocusBandOverlay = false,
             showOriginal = false
         )
 
         var rawOutBmp: Bitmap? = null
-        var lumoOutBmp: Bitmap? = null
+        var mainOutBmp: Bitmap? = null
 
         val decoder = runCatching {
             BitmapRegionDecoder.newInstance(baseFile.absolutePath)
         }.getOrNull() ?: return@withContext ExportResult(null, error = "Region decoder unavailable")
 
-        val glSession = HybridPortraitGlEngine.TiledExportSession.open(
+        val glSession = PortraitEditorGlEngine.TiledExportSession.open(
             fullW = fullW,
             fullH = fullH,
             depthRgArgb = session.depthRgArgb,
@@ -109,10 +116,8 @@ object TiledPortraitExporter {
 
             if (saveDualPair) {
                 rawOutBmp = Bitmap.createBitmap(fullW, fullH, Bitmap.Config.ARGB_8888)
-                lumoOutBmp = Bitmap.createBitmap(fullW, fullH, Bitmap.Config.ARGB_8888)
-            } else {
-                lumoOutBmp = Bitmap.createBitmap(fullW, fullH, Bitmap.Config.ARGB_8888)
             }
+            mainOutBmp = Bitmap.createBitmap(fullW, fullH, Bitmap.Config.ARGB_8888)
 
             val totalSteps = tiles.size * (if (saveDualPair) 2 else 1)
             var doneSteps = 0
@@ -148,9 +153,9 @@ object TiledPortraitExporter {
                         innerW = tile.innerW,
                         innerH = tile.innerH,
                         params = renderParams,
-                        lutIntensityOverride = if (saveDualPair) state.lutIntensity.coerceAtLeast(0f) else state.lutIntensity
+                        lutIntensityOverride = if (saveDualPair) 1.0f else state.lutIntensity
                     ) ?: throw IllegalStateException("GLES tile render failed")
-                    lumoOutBmp!!.setPixels(finalPx, 0, tile.innerW, tile.innerX, tile.innerY, tile.innerW, tile.innerH)
+                    mainOutBmp.setPixels(finalPx, 0, tile.innerW, tile.innerX, tile.innerY, tile.innerW, tile.innerH)
                     doneSteps++
                     onProgress?.invoke((doneSteps.toFloat() / totalSteps).coerceIn(0f, 0.92f))
                 } finally {
@@ -158,6 +163,7 @@ object TiledPortraitExporter {
                 }
             }
 
+            // Always write NEW VELA_EDIT_* files so original captures are never overwritten!
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
             var rawUri: Uri? = null
             var lumoUri: Uri? = null
@@ -166,12 +172,12 @@ object TiledPortraitExporter {
                 val rawJob = if (saveDualPair && rawOutBmp != null) {
                     async(Dispatchers.IO) {
                         mediaRepo.saveNeutralBitmapWithResult(
-                            baseName = "${MediaStoreRepository.RAW_PORTRAIT_PREFIX}$stamp",
-                            bitmap = rawOutBmp!!,
+                            baseName = "VELA_EDIT_RAW_$stamp",
+                            bitmap = rawOutBmp,
                             format = CompanionFormat.JPEG_100,
                             iso = state.iso,
                             exposureTimeNs = state.exposureTimeNs,
-                            aperture = state.fStop,
+                            aperture = state.apertureFStop,
                             focalEquivMm = state.focalEquivMm,
                             orientationDegrees = 0,
                             jpegQuality = MediaStoreRepository.PORTRAIT_JPEG_QUALITY
@@ -179,19 +185,15 @@ object TiledPortraitExporter {
                     }
                 } else null
 
-                val mainName = if (saveDualPair) {
-                    "${MediaStoreRepository.LUMO_PORTRAIT_PREFIX}$stamp"
-                } else {
-                    "VELA_EDIT_$stamp"
-                }
-                val lumoJob = async(Dispatchers.IO) {
+                val mainName = if (saveDualPair) "VELA_EDIT_LUMO_$stamp" else "VELA_EDIT_$stamp"
+                val mainJob = async(Dispatchers.IO) {
                     mediaRepo.saveNeutralBitmapWithResult(
                         baseName = mainName,
-                        bitmap = lumoOutBmp!!,
+                        bitmap = mainOutBmp,
                         format = CompanionFormat.JPEG_100,
                         iso = state.iso,
                         exposureTimeNs = state.exposureTimeNs,
-                        aperture = state.fStop,
+                        aperture = state.apertureFStop,
                         focalEquivMm = state.focalEquivMm,
                         orientationDegrees = 0,
                         jpegQuality = MediaStoreRepository.PORTRAIT_JPEG_QUALITY
@@ -199,18 +201,15 @@ object TiledPortraitExporter {
                 }
 
                 rawJob?.await()?.let { res ->
-                    rawUri = res.uri ?: throw IllegalStateException(res.error ?: "RAW save failed")
+                    rawUri = res.uri ?: throw IllegalStateException(res.error ?: "Edit RAW save failed")
                 }
-                lumoJob.await().let { res ->
+                mainJob.await().let { res ->
                     lumoUri = res.uri ?: throw IllegalStateException(res.error ?: "Edit save failed")
                 }
             }
 
-            val updatedState = state.copy(
-                latestRawUri = rawUri?.toString() ?: state.latestRawUri,
-                latestLumoUri = lumoUri?.toString() ?: state.latestLumoUri
-            )
-            PortraitSessionStore.saveSessionEdits(context, updatedState, brushMask, session.dmW, session.dmH)
+            // Keep original latestRawUri/latestLumoUri untouched if editing a camera session; persist state & brush.
+            PortraitSessionStore.saveSessionEdits(context, state, brushMask, session.dmW, session.dmH)
             onProgress?.invoke(1f)
 
             val elapsed = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
@@ -227,7 +226,7 @@ object TiledPortraitExporter {
             glSession.close()
             decoder.recycle()
             rawOutBmp?.let { if (!it.isRecycled) it.recycle() }
-            lumoOutBmp?.let { if (!it.isRecycled) it.recycle() }
+            mainOutBmp?.let { if (!it.isRecycled) it.recycle() }
         }
     }
 }

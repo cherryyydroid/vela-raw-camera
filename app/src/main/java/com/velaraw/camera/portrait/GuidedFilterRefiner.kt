@@ -78,13 +78,13 @@ object GuidedFilterRefiner {
             }
         }
 
-        // Tuned tighter radius & regularization (or caller override for ~14px flat-surface depth smoothing).
+        // Tuned radius & regularization (or caller override for ~14px flat-surface depth smoothing).
         val radius = if (radiusOverride != null) {
             (radiusOverride / subsample).coerceIn(2, 18)
         } else {
-            (minOf(sw, sh) * (0.009f + clampedStrength * 0.008f)).toInt().coerceIn(2, 9)
+            (minOf(sw, sh) * (0.011f + clampedStrength * 0.009f)).toInt().coerceIn(2, 10)
         }
-        val eps = epsOverride ?: (0.00014f + (1f - clampedStrength) * 0.011f)
+        val eps = epsOverride ?: (0.00025f + (1f - clampedStrength) * 0.016f)
 
         val meanR = boxFilter(rSub, sw, sh, radius)
         val meanG = boxFilter(gSub, sw, sh, radius)

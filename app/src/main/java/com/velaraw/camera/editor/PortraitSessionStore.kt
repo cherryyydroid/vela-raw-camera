@@ -31,6 +31,7 @@ object PortraitSessionStore {
     data class PortraitEditState(
         val sessionId: String,
         val createdAtMs: Long,
+        val sourceMode: String = EditorTapAndDepthLogic.SourceMode.SESSION.serialized,
         val lensLabel: String = "2x (50mm)",
         val width: Int = 0,
         val height: Int = 0,
@@ -38,7 +39,10 @@ object PortraitSessionStore {
         val focusY: Float = 0.45f,
         val selectedSubjectId: Int = -1,
         val focalDepth: Float = 0.72f,
-        val fStop: Float = 2.0f,
+        val sharpBand: Float = 0.08f,
+        val falloffGamma: Float = EditorTapAndDepthLogic.DEFAULT_FALLOFF_GAMMA,
+        val apertureFStop: Float = 2.0f,
+        val blurIntensity: Float = EditorTapAndDepthLogic.DEFAULT_BLUR_INTENSITY,
         val lutIntensity: Float = 1.0f,
         val hasBrushEdits: Boolean = false,
         val latestRawUri: String? = null,
@@ -63,10 +67,11 @@ object PortraitSessionStore {
                 append('"')
             }
             fun safeF(v: Float, def: Float): Float = if (v.isFinite()) v else def
-            return buildString(384) {
+            return buildString(512) {
                 append('{')
                 append("\"sessionId\":").append(esc(sessionId)).append(',')
                 append("\"createdAtMs\":").append(createdAtMs).append(',')
+                append("\"sourceMode\":").append(esc(sourceMode)).append(',')
                 append("\"lensLabel\":").append(esc(lensLabel)).append(',')
                 append("\"width\":").append(width).append(',')
                 append("\"height\":").append(height).append(',')
@@ -74,7 +79,10 @@ object PortraitSessionStore {
                 append("\"focusY\":").append(safeF(focusY, 0.45f)).append(',')
                 append("\"selectedSubjectId\":").append(selectedSubjectId).append(',')
                 append("\"focalDepth\":").append(safeF(focalDepth, 0.72f)).append(',')
-                append("\"fStop\":").append(safeF(fStop, 2.0f)).append(',')
+                append("\"sharpBand\":").append(safeF(sharpBand, 0.08f)).append(',')
+                append("\"falloffGamma\":").append(safeF(falloffGamma, 1.0f)).append(',')
+                append("\"apertureFStop\":").append(safeF(apertureFStop, 2.0f)).append(',')
+                append("\"blurIntensity\":").append(safeF(blurIntensity, 1.0f)).append(',')
                 append("\"lutIntensity\":").append(safeF(lutIntensity, 1.0f)).append(',')
                 append("\"hasBrushEdits\":").append(hasBrushEdits).append(',')
                 append("\"latestRawUri\":").append(esc(latestRawUri ?: "")).append(',')
@@ -90,17 +98,30 @@ object PortraitSessionStore {
             fun fromJson(text: String): PortraitEditState? = runCatching {
                 val m = parseFlatJson(text)
                 val id = m["sessionId"]?.takeIf { it.isNotBlank() } ?: return null
+                val fStop = EditorTapAndDepthLogic.clampApertureFStop(
+                    (m["apertureFStop"] ?: m["fStop"])?.toFloatOrNull() ?: 2.0f
+                )
                 PortraitEditState(
                     sessionId = id,
                     createdAtMs = m["createdAtMs"]?.toLongOrNull() ?: 0L,
+                    sourceMode = EditorTapAndDepthLogic.SourceMode.fromString(m["sourceMode"]).serialized,
                     lensLabel = m["lensLabel"] ?: "2x (50mm)",
                     width = m["width"]?.toIntOrNull() ?: 0,
                     height = m["height"]?.toIntOrNull() ?: 0,
                     focusX = (m["focusX"]?.toFloatOrNull() ?: 0.5f).coerceIn(0f, 1f),
                     focusY = (m["focusY"]?.toFloatOrNull() ?: 0.45f).coerceIn(0f, 1f),
                     selectedSubjectId = m["selectedSubjectId"]?.toIntOrNull() ?: -1,
-                    focalDepth = (m["focalDepth"]?.toFloatOrNull() ?: 0.72f).coerceIn(0f, 1f),
-                    fStop = (m["fStop"]?.toFloatOrNull() ?: 2.0f).coerceIn(1.4f, 16f),
+                    focalDepth = EditorTapAndDepthLogic.clampFocusPlane(m["focalDepth"]?.toFloatOrNull() ?: 0.72f),
+                    sharpBand = EditorTapAndDepthLogic.clampSharpBand(
+                        m["sharpBand"]?.toFloatOrNull() ?: EditorTapAndDepthLogic.defaultSharpBandFor(fStop)
+                    ),
+                    falloffGamma = EditorTapAndDepthLogic.clampFalloffGamma(
+                        m["falloffGamma"]?.toFloatOrNull() ?: EditorTapAndDepthLogic.DEFAULT_FALLOFF_GAMMA
+                    ),
+                    apertureFStop = fStop,
+                    blurIntensity = EditorTapAndDepthLogic.clampBlurIntensity(
+                        m["blurIntensity"]?.toFloatOrNull() ?: EditorTapAndDepthLogic.DEFAULT_BLUR_INTENSITY
+                    ),
                     lutIntensity = (m["lutIntensity"]?.toFloatOrNull() ?: 1.0f).coerceIn(0f, 1f),
                     hasBrushEdits = m["hasBrushEdits"]?.equals("true", ignoreCase = true) == true,
                     latestRawUri = m["latestRawUri"]?.takeIf { it.isNotBlank() },
@@ -377,7 +398,7 @@ object PortraitSessionStore {
         val dir = sessionDir(context, state.sessionId)
         if (!dir.exists()) return@withContext
         val brushModified = brushMask != null && brushMask.any { (it.toInt() and 0xFF) != RefineBrushEngine.DEFAULT_VALUE }
-        if (brushModified && brushMask != null && brushMask.size == dmW * dmH) {
+        if (brushModified && brushMask!!.size == dmW * dmH) {
             val argb = IntArray(dmW * dmH) { i ->
                 val v = brushMask[i].toInt() and 0xFF
                 (0xFF shl 24) or (v shl 16) or (v shl 8) or v

@@ -27,9 +27,9 @@ import com.velaraw.camera.data.OutputResolution
 import com.velaraw.camera.data.RenderStageTimings
 import com.velaraw.camera.data.ResolutionClass
 import com.velaraw.camera.diagnostic.PortraitDiagnosticLab
+import com.velaraw.camera.editor.EditorTapAndDepthLogic
 import com.velaraw.camera.editor.PortraitSessionStore
 import com.velaraw.camera.gpu.GlesPortraitProcessor
-import com.velaraw.camera.gpu.HybridPortraitGlEngine
 import com.velaraw.camera.portrait.BokehRenderer
 import com.velaraw.camera.portrait.OcclusionAwareBokehRenderer
 import com.velaraw.camera.portrait.PortraitDepthEngine
@@ -682,24 +682,23 @@ class PortraitJobManager(
                 var compLutMs = 0L
 
                 val mrtRes = try {
-                    HybridPortraitGlEngine.renderCaptureDualMrt(
+                    GlesPortraitProcessor.renderFusedPortraitMrtGles30(
                         sharpSource = crispPortrait,
                         invDepth = invDepthField,
                         subjectMatte = matteField,
-                        subjectIds = depthResult.subjectIds,
                         dmW = depthResult.width,
                         dmH = depthResult.height,
                         focalDepth = depthResult.focalDepth,
-                        selectedSubjectId = depthResult.selectedSubjectId,
                         fStop = rec.aperture,
+                        wbGrid = neutralWb,
+                        applyWbCorrection = false,
                         subjectLut = subjLut,
                         backgroundLut = bgLut,
                         lutIntensity = rec.lutIntensity,
-                        wantLumo = wantLumo,
-                        focusPoint = depthResult.positivePromptNorm ?: (0.5f to 0.45f)
+                        wantLumo = wantLumo
                     )
                 } catch (t: Throwable) {
-                    diagErrors.add("GLES-Creamy ${t.javaClass.simpleName}")
+                    diagErrors.add("GLES-MRT ${t.javaClass.simpleName}")
                     null
                 }
 
@@ -944,11 +943,12 @@ class PortraitJobManager(
                 }
                 _statusToast.value = "$savedLabel saved · ${String.format(Locale.US, "%.1fs", totalFinalMs / 1000f)} ($gpuBackend)"
 
-                // Async sidecar save for instant non-destructive Portrait Editor (zero added shutter latency!)
+                // Lightweight, isolated async post-save hook (NEVER affects capture/Gallery saving!)
                 handedOffBaseForSession = true
                 val sessionState = PortraitSessionStore.PortraitEditState(
                     sessionId = jobId,
                     createdAtMs = rec.createdMs,
+                    sourceMode = EditorTapAndDepthLogic.SourceMode.SESSION.serialized,
                     lensLabel = lensLabel,
                     width = fw,
                     height = fh,
@@ -956,7 +956,10 @@ class PortraitJobManager(
                     focusY = depthResult.positivePromptNorm?.second ?: 0.45f,
                     selectedSubjectId = depthResult.selectedSubjectId,
                     focalDepth = depthResult.focalDepth,
-                    fStop = rec.aperture,
+                    sharpBand = EditorTapAndDepthLogic.defaultSharpBandFor(rec.aperture),
+                    falloffGamma = EditorTapAndDepthLogic.DEFAULT_FALLOFF_GAMMA,
+                    apertureFStop = rec.aperture,
+                    blurIntensity = EditorTapAndDepthLogic.DEFAULT_BLUR_INTENSITY,
                     lutIntensity = rec.lutIntensity,
                     hasBrushEdits = false,
                     latestRawUri = rawPortraitUri?.toString(),
@@ -984,7 +987,8 @@ class PortraitJobManager(
                             dmH = dmH,
                             maxSessionsCap = sessionCap
                         )
-                    } catch (_: Throwable) {
+                    } catch (t: Throwable) {
+                        android.util.Log.w("VelaRawSession", "Optional sidecar save skipped: ${t.message}")
                     } finally {
                         if (!crispPortrait.isRecycled) crispPortrait.recycle()
                     }
